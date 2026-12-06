@@ -7,7 +7,7 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <title>ISBN Book Scanner</title>
+  <title>ISBN Book Scanner（版元ドットコム連携）</title>
   <link rel="manifest" href="./manifest.json">
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
   <link rel="apple-touch-icon" href="./icons/icon-192.png">
@@ -28,6 +28,14 @@
         </div>
       </div>
       <div class="header-actions">
+        <a
+          href="https://www.hanmoto.com/"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="icon-btn link-icon-btn"
+          title="版元ドットコムを開く"
+          aria-label="版元ドットコムを開く"
+        >📖</a>
         <button id="btn-sound" class="icon-btn" type="button" aria-label="読み取り音の切替" title="読み取り音 ON/OFF">
           🔊
         </button>
@@ -55,7 +63,7 @@
         <!-- Idle overlay before camera starts -->
         <div id="camera-placeholder" class="camera-placeholder">
           <div class="placeholder-icon">📷</div>
-          <p class="placeholder-title">カメラを起動してISBNをスキャン</p>
+          <p class="placeholder-title">バーコードから版元ドットコム情報を取得</p>
           <p class="placeholder-sub">2段バーコードの上段（978 / 979）だけを自動判別します</p>
           <button id="btn-start-camera" class="btn btn-primary btn-lg" type="button">
             カメラを起動する
@@ -88,29 +96,38 @@
         </div>
       </div>
 
-      <!-- Manual ISBN Input -->
+      <!-- Manual ISBN / Hanmoto URL Input -->
       <form id="manual-form" class="manual-bar" autocomplete="off">
         <input
           id="manual-isbn"
           type="text"
           inputmode="text"
-          placeholder="ISBN手入力（13桁 / 10桁 / ハイフン可）"
-          aria-label="ISBN手入力"
+          placeholder="ISBN または 版元ドットコムURL を入力"
+          aria-label="ISBNまたは版元ドットコムURL手入力"
         >
-        <button type="submit" class="btn btn-secondary">検索</button>
+        <button type="submit" class="btn btn-secondary">取得</button>
       </form>
     </section>
 
     <!-- Loading Indicator -->
     <div id="lookup-loading" class="loading-card hidden">
       <div class="spinner"></div>
-      <span id="loading-message">書籍情報を検索中...</span>
+      <span id="loading-message">版元ドットコムから情報を取得中...</span>
     </div>
 
     <!-- Book Confirmation / Edit Card -->
     <section id="book-card" class="book-card hidden" aria-live="polite">
       <div class="book-card-header">
-        <span id="book-source-badge" class="badge badge-info">openBD</span>
+        <div class="source-group">
+          <span id="book-source-badge" class="badge badge-info">版元ドットコム</span>
+          <a
+            id="book-hanmoto-link"
+            href="https://www.hanmoto.com/"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="hanmoto-ext-link"
+          >版元ドットコムで見る ↗</a>
+        </div>
         <span id="book-isbn-display" class="isbn-mono">9780000000000</span>
       </div>
 
@@ -192,7 +209,7 @@
 
       <div class="modal-body">
         <label class="field-label">
-          <span>GAS Webアプリ URL（必須）</span>
+          <span>GAS Webアプリ URL（必須：版元ドットコム取得＆保存用）</span>
           <input
             id="setting-gas-url"
             type="url"
@@ -223,7 +240,7 @@
           </label>
           <label class="checkbox-row">
             <input id="setting-include-cover" type="checkbox">
-            <span>Notionの「表紙」列にも書影URLをセットする（任意）</span>
+            <span>Notionの「表紙」列にも版元ドットコム書影をセット（任意）</span>
           </label>
         </div>
 

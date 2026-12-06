@@ -1,7 +1,7 @@
 {
-  "name": "ISBN Book Scanner",
+  "name": "ISBN Book Scanner (版元ドットコム連携)",
   "short_name": "ISBNスキャン",
-  "description": "スマホカメラでISBNバーコードを読み取り、Notion DBとGoogleスプレッドシートへ自動追記する専用アプリ",
+  "description": "スマホカメラでISBNバーコードを読み取り、版元ドットコムの書誌情報をNotion DBとGoogleスプレッドシートへ自動追記するアプリ",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
@@ -26,5 +26,14 @@
       "sizes": "any",
       "type": "image/svg+xml"
     }
-  ]
+  ],
+  "share_target": {
+    "action": "./",
+    "method": "GET",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url"
+    }
+  }
 }

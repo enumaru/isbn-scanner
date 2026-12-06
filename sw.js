@@ -1,4 +1,4 @@
-const CACHE_NAME = 'isbn-scanner-v1';
+const CACHE_NAME = 'isbn-scanner-v2';
 const APP_SHELL = [
   './',
   './index.html',
@@ -33,18 +33,22 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
-  // API呼び出し（openBD, Google Books, GAS）はキャッシュせず常にネットワーク優先
   if (url.origin !== self.location.origin) {
     return;
   }
 
+  // クエリパラメータ付きの起動（Android共有メニュー ?url=... 等）もキャッシュ済みindex.htmlで受け止める
+  const cacheKey = url.pathname.endsWith('/') ? './index.html' : req;
+
   event.respondWith(
     fetch(req)
       .then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+        if (url.search === '') {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+        }
         return res;
       })
-      .catch(() => caches.match(req))
+      .catch(() => caches.match(cacheKey))
   );
 });

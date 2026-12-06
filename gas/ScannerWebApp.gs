@@ -1,14 +1,18 @@
 /**
  * ============================================================================
- * ScannerWebApp.gs — スマホISBNバーコードスキャナー連携用バックエンド (GAS)
+ * ScannerWebApp.gs — 版元ドットコム起点 ISBNスキャナー連携用バックエンド (GAS)
  * ============================================================================
  * 既存のスクリプトと関数名が衝突しないよう、内部関数はすべて `isbnScanner_` 接頭辞を付与しています。
  * 「ISBNから情報取得シート」のスクリプトエディタに新しいファイル（ScannerWebApp.gs）として追加してください。
  *
+ * 【データ取得元】
+ *   版元ドットコム（https://www.hanmoto.com/bd/isbn/{ISBN13}）
+ *   ※ルビ（<rt>要素）を除去して純粋な書名・副題・著者・発行元・書店発売日・書影を取得します。
+ *
  * 【スクリプトプロパティ設定項目】（プロジェクトの設定 ＞ スクリプト プロパティ）
  *   - NOTION_TOKEN       : Notion インテグレーションシークレット（ntn_... または secret_...）
  *   - NOTION_DATABASE_ID : Notion データベースのURL または 32桁ID
- *   - APP_SECRET         : （任意）スマホアプリ側と共有する合言葉（設定すると第三者の誤送信を防止）
+ *   - APP_SECRET         : （任意）スマホアプリ側と共有する合言葉
  *   - SPREADSHEET_ID     : （任意）シートに紐づくGASとして追加した場合は省略可
  *   - SHEET_NAME         : （任意）省略時は「シート1」
  */
@@ -16,11 +20,12 @@
 var ISBN_SCANNER_CONFIG = {
   DEFAULT_SHEET_NAME: 'シート1',
   NOTION_API_VERSION: '2022-06-28',
-  SCHEMA_CACHE_SECONDS: 600
+  SCHEMA_CACHE_SECONDS: 600,
+  BOOK_CACHE_SECONDS: 1800
 };
 
 /**
- * GETリクエスト処理（疎通確認・NDL書誌検索フォールバック用）
+ * GETリクエスト処理（疎通確認・版元ドットコム書誌検索）
  */
 function doGet(e) {
   try {
@@ -32,21 +37,26 @@ function doGet(e) {
     }
 
     if (action === 'ping') {
-      var status = isbnScanner_getConfigStatus_();
       return isbnScanner_jsonResponse_({
         ok: true,
-        message: 'ISBN Scanner GAS Backend is running.',
-        status: status
+        message: 'ISBN Scanner GAS Backend (hanmoto.com) is running.',
+        status: isbnScanner_getConfigStatus_()
       });
     }
 
     if (action === 'lookup') {
-      var isbn = isbnScanner_normalizeToIsbn13_(params.isbn || '');
+      var isbn = isbnScanner_extractOrNormalizeIsbn13_(params.isbn || '');
       if (!isbn) {
         return isbnScanner_jsonResponse_({ ok: false, error: '有効なISBNではありません。' });
       }
-      var book = isbnScanner_lookupNdl_(isbn);
-      return isbnScanner_jsonResponse_({ ok: true, found: !!book, book: book });
+      var book = isbnScanner_lookupHanmoto_(isbn);
+      var dupInfo = isbnScanner_checkDuplicates_(isbn, true, true);
+      return isbnScanner_jsonResponse_({
+        ok: true,
+        found: !!book,
+        book: book || isbnScanner_emptyBook_(isbn),
+        duplicateInfo: dupInfo
+      });
     }
 
     return isbnScanner_jsonResponse_({ ok: false, error: '未対応のactionです: ' + action });
@@ -56,7 +66,7 @@ function doGet(e) {
 }
 
 /**
- * POSTリクエスト処理（書籍データの保存・重複チェック・疎通確認）
+ * POSTリクエスト処理（版元ドットコム検索＋重複照会・書籍保存・疎通確認）
  */
 function doPost(e) {
   var lock = LockService.getScriptLock();
@@ -78,12 +88,22 @@ function doPost(e) {
     }
 
     if (action === 'lookup') {
-      var lookupIsbn = isbnScanner_normalizeToIsbn13_(payload.isbn || '');
+      var lookupIsbn = isbnScanner_extractOrNormalizeIsbn13_(payload.isbn || '');
       if (!lookupIsbn) {
         return isbnScanner_jsonResponse_({ ok: false, error: '有効なISBNではありません。' });
       }
-      var foundBook = isbnScanner_lookupNdl_(lookupIsbn);
-      return isbnScanner_jsonResponse_({ ok: true, found: !!foundBook, book: foundBook });
+      var foundBook = isbnScanner_lookupHanmoto_(lookupIsbn);
+      var dupCheck = isbnScanner_checkDuplicates_(
+        lookupIsbn,
+        payload.saveToSheet !== false,
+        payload.saveToNotion !== false
+      );
+      return isbnScanner_jsonResponse_({
+        ok: true,
+        found: !!foundBook,
+        book: foundBook || isbnScanner_emptyBook_(lookupIsbn),
+        duplicateInfo: dupCheck
+      });
     }
 
     if (action !== 'save') {
@@ -97,31 +117,33 @@ function doPost(e) {
     }
 
     var bookData = payload.book || {};
-    var isbn13 = isbnScanner_normalizeToIsbn13_(bookData.isbn || '');
+    var isbn13 = isbnScanner_extractOrNormalizeIsbn13_(bookData.isbn || payload.isbn || '');
     if (!isbn13) {
       return isbnScanner_jsonResponse_({ ok: false, error: 'ISBNが不正です: ' + (bookData.isbn || '') });
     }
 
-    // タイトル等が未取得の場合、GAS側でもNDL検索を試みる
+    // タイトル等が未指定の場合（連続自動保存モード等）、版元ドットコムから直接取得
     if (!bookData.title) {
-      var fallback = isbnScanner_lookupNdl_(isbn13);
-      if (fallback) {
-        bookData.title = bookData.title || fallback.title;
-        bookData.author = bookData.author || fallback.author;
-        bookData.publisher = bookData.publisher || fallback.publisher;
-        bookData.pubdate = bookData.pubdate || fallback.pubdate;
+      var fetched = isbnScanner_lookupHanmoto_(isbn13);
+      if (fetched) {
+        bookData.title = bookData.title || fetched.title;
+        bookData.author = bookData.author || fetched.author;
+        bookData.publisher = bookData.publisher || fetched.publisher;
+        bookData.pubdate = bookData.pubdate || fetched.pubdate;
+        bookData.cover = bookData.cover || fetched.cover;
       }
     }
 
     var normalizedBook = {
       isbn: isbn13,
-      title: isbnScanner_cleanText_(bookData.title || '（タイトル不明）'),
+      title: isbnScanner_cleanText_(bookData.title || '（版元ドットコム未掲載・タイトル不明）'),
       author: isbnScanner_cleanText_(bookData.author || ''),
       publisher: isbnScanner_cleanText_(bookData.publisher || ''),
       pubdateRaw: isbnScanner_cleanText_(bookData.pubdate || ''),
       sheetDate: isbnScanner_formatDateForSheet_(bookData.pubdate || ''),
       isoDate: isbnScanner_formatDateForNotion_(bookData.pubdate || ''),
-      coverUrl: isbnScanner_cleanText_(bookData.cover || '')
+      coverUrl: isbnScanner_cleanText_(bookData.cover || ''),
+      hanmotoUrl: 'https://www.hanmoto.com/bd/isbn/' + isbn13
     };
 
     var saveToSheet = payload.saveToSheet !== false;
@@ -134,37 +156,20 @@ function doPost(e) {
     var hasNotionConfig = !!(props.getProperty('NOTION_TOKEN') && props.getProperty('NOTION_DATABASE_ID'));
 
     // 1. 重複チェック
-    var duplicates = [];
-    var sheetDupRow = null;
-    if (saveToSheet) {
-      sheetDupRow = isbnScanner_findDuplicateInSheet_(isbn13);
-      if (sheetDupRow) {
-        duplicates.push('スプレッドシート（' + sheetDupRow + '行目）');
-      }
-    }
+    var dupStatus = isbnScanner_checkDuplicates_(isbn13, saveToSheet, saveToNotion);
+    var sheetDupRow = dupStatus.sheetRow;
+    var notionDupPageUrl = dupStatus.notionUrl;
 
-    var notionDupPageUrl = null;
-    if (saveToNotion && hasNotionConfig) {
-      notionDupPageUrl = isbnScanner_findDuplicateInNotion_(isbn13);
-      if (notionDupPageUrl) {
-        duplicates.push('Notion DB');
-      }
-    }
-
-    if (!forceSave && duplicates.length > 0) {
-      var missingTargets = [];
-      if (saveToSheet && !sheetDupRow) missingTargets.push('sheet');
-      if (saveToNotion && hasNotionConfig && !notionDupPageUrl) missingTargets.push('notion');
-
+    if (!forceSave && dupStatus.isDuplicate) {
       return isbnScanner_jsonResponse_({
         ok: true,
         status: 'duplicate',
-        duplicates: duplicates,
-        missingTargets: missingTargets,
+        duplicates: dupStatus.duplicates,
+        missingTargets: dupStatus.missingTargets,
         sheetRow: sheetDupRow,
         notionUrl: notionDupPageUrl,
         book: normalizedBook,
-        message: 'すでに登録済みです: ' + duplicates.join(' / ')
+        message: 'すでに登録済みです: ' + dupStatus.duplicates.join(' / ')
       });
     }
 
@@ -232,32 +237,301 @@ function doPost(e) {
 }
 
 /**
- * エディタから手動実行して設定状態とNotion接続を確認するためのテスト関数
- * （GAS画面上部の関数選択で `isbnScanner_testConnection` を選んで「実行」を押してください）
+ * エディタから手動実行して「版元ドットコム取得」「シート接続」「Notion接続」を一括確認するテスト関数
  */
 function isbnScanner_testConnection() {
   var status = isbnScanner_getConfigStatus_();
-  Logger.log('=== 設定ステータス ===');
+  Logger.log('=== 1. 設定ステータス ===');
   Logger.log(JSON.stringify(status, null, 2));
 
+  var sample = isbnScanner_lookupHanmoto_('9784121508805');
+  Logger.log('=== 2. 版元ドットコム取得テスト (9784121508805) ===');
+  Logger.log(JSON.stringify(sample, null, 2));
+
   var sheet = isbnScanner_getTargetSheet_();
-  Logger.log('スプレッドシート接続OK: シート名「' + sheet.getName() + '」 / 現在の行数: ' + sheet.getLastRow() + '行');
+  Logger.log('=== 3. スプレッドシート接続OK ===');
+  Logger.log('シート名「' + sheet.getName() + '」 / 現在の行数: ' + sheet.getLastRow() + '行');
 
   var props = PropertiesService.getScriptProperties();
-  var token = props.getProperty('NOTION_TOKEN');
-  var rawDbId = props.getProperty('NOTION_DATABASE_ID');
-  if (token && rawDbId) {
+  if (props.getProperty('NOTION_TOKEN') && props.getProperty('NOTION_DATABASE_ID')) {
     var schema = isbnScanner_getNotionSchema_(true);
-    Logger.log('Notion DB接続OK: データベースタイトル「' + schema.dbTitle + '」');
-    Logger.log('自動認識された列マッピング: ' + JSON.stringify(schema.mapping, null, 2));
+    Logger.log('=== 4. Notion DB接続OK ===');
+    Logger.log('DBタイトル: 「' + schema.dbTitle + '」');
+    Logger.log('認識された列: ' + JSON.stringify(schema.mapping, null, 2));
   } else {
-    Logger.log('Notion未設定: NOTION_TOKEN と NOTION_DATABASE_ID をスクリプトプロパティに設定してください。');
+    Logger.log('=== 4. Notion未設定 ===');
+    Logger.log('NOTION_TOKEN と NOTION_DATABASE_ID をスクリプトプロパティに設定してください。');
   }
 }
 
 /* ============================================================================
- * 内部ヘルパー関数群（既存コード非干渉）
+ * 版元ドットコム（https://www.hanmoto.com/bd/isbn/{ISBN13}）解析処理
  * ============================================================================ */
+
+function isbnScanner_lookupHanmoto_(isbn13) {
+  var cache = CacheService.getScriptCache();
+  var cacheKey = 'hanmoto_book_v1_' + isbn13;
+  var cached = cache.get(cacheKey);
+  if (cached) {
+    try {
+      return JSON.parse(cached);
+    } catch (e) {}
+  }
+
+  var hanmotoUrl = 'https://www.hanmoto.com/bd/isbn/' + encodeURIComponent(isbn13);
+  var res = UrlFetchApp.fetch(hanmotoUrl, {
+    muteHttpExceptions: true,
+    followRedirects: true
+  });
+
+  var code = res.getResponseCode();
+  if (code === 200) {
+    var html = res.getContentText('UTF-8');
+    var parsed = isbnScanner_parseHanmotoHtml_(html, isbn13, hanmotoUrl);
+    if (parsed) {
+      cache.put(cacheKey, JSON.stringify(parsed), ISBN_SCANNER_CONFIG.BOOK_CACHE_SECONDS);
+    }
+    return parsed;
+  }
+
+  // 版元ドットコムWebサイトが早朝メンテナンス等（503等）の場合のみ、版元ドットコム公式ミラーのopenBDで補完
+  if (code >= 500) {
+    return isbnScanner_lookupOpenBdFallback_(isbn13, hanmotoUrl);
+  }
+
+  return null;
+}
+
+function isbnScanner_lookupOpenBdFallback_(isbn13, hanmotoUrl) {
+  try {
+    var res = UrlFetchApp.fetch('https://api.openbd.jp/v1/get?isbn=' + encodeURIComponent(isbn13), {
+      muteHttpExceptions: true
+    });
+    if (res.getResponseCode() !== 200) return null;
+    var arr = JSON.parse(res.getContentText('UTF-8'));
+    var data = arr && arr[0];
+    if (!data) return null;
+
+    var summary = data.summary || {};
+    var onix = data.onix || {};
+    var hanmoto = data.hanmoto || {};
+
+    var title = '';
+    var td = onix.DescriptiveDetail && onix.DescriptiveDetail.TitleDetail;
+    if (td && td.TitleElement) {
+      var els = Array.isArray(td.TitleElement) ? td.TitleElement : [td.TitleElement];
+      var mainEl = els[0];
+      for (var i = 0; i < els.length; i++) {
+        if (els[i].TitleElementLevel === '01') {
+          mainEl = els[i];
+          break;
+        }
+      }
+      if (mainEl && mainEl.TitleText && mainEl.TitleText.content) {
+        title = isbnScanner_cleanText_(mainEl.TitleText.content);
+        var sub = (mainEl.Subtitle && mainEl.Subtitle.content) ? isbnScanner_cleanText_(mainEl.Subtitle.content) : '';
+        if (sub && title.indexOf(sub) === -1) {
+          title = title + ' : ' + sub;
+        }
+      }
+    }
+    if (!title) title = isbnScanner_cleanText_(summary.title || '');
+    if (!title) return null;
+
+    var author = isbnScanner_cleanText_(
+      String(summary.author || '')
+        .replace(/,\s*\d{4}-\d{0,4}/g, '')
+        .replace(/[／\/]\s*(著|編|訳|監修|原作|作|絵|他|ほか)/g, ' ')
+        .replace(/,\s*/g, ' ')
+    );
+    var rawDate = summary.pubdate || hanmoto.dateshuppan || '';
+
+    return {
+      isbn: isbn13,
+      title: title,
+      author: author,
+      publisher: isbnScanner_cleanText_(summary.publisher || ''),
+      pubdate: isbnScanner_formatDateForSheet_(rawDate),
+      cover: isbnScanner_cleanText_(summary.cover || ''),
+      hanmotoUrl: hanmotoUrl,
+      source: '版元ドットコム (openBDミラー)'
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+function isbnScanner_parseHanmotoHtml_(html, isbn13, hanmotoUrl) {
+  if (!html) return null;
+
+  var h1Match = html.match(/<h1[^>]*class=["'](?:[^"']*\s)?book-title-block(?:\s[^"']*)?["'][^>]*>([\s\S]*?)<\/h1>/i);
+  if (!h1Match || !/class=["'](?:[^"']*\s)?book-title(?:\s[^"']*)?["']/i.test(h1Match[1])) {
+    return null;
+  }
+
+  // <rt>内にネストされた<span>による閉じタグ誤判定とヨミガナ混入を防ぐため、先に<rt>と<rp>を完全除去する
+  var h1NoRuby = h1Match[1]
+    .replace(/<rt\b[^>]*>[\s\S]*?<\/rt>/gi, '')
+    .replace(/<rp\b[^>]*>[\s\S]*?<\/rp>/gi, '');
+
+  var mainTitle = isbnScanner_stripTagsAndDecode_(
+    isbnScanner_firstCapture_(h1NoRuby, /<span[^>]*class=["'](?:[^"']*\s)?book-title(?:\s[^"']*)?["'][^>]*>([\s\S]*?)<\/span>/i)
+  );
+  var titleSuffix = isbnScanner_stripTagsAndDecode_(
+    isbnScanner_firstCapture_(h1NoRuby, /<span[^>]*class=["'](?:[^"']*\s)?book-title-suffix(?:\s[^"']*)?["'][^>]*>([\s\S]*?)<\/span>/i)
+  );
+  var subTitle = isbnScanner_stripTagsAndDecode_(
+    isbnScanner_firstCapture_(h1NoRuby, /<span[^>]*class=["'](?:[^"']*\s)?book-subtitle-text(?:\s[^"']*)?["'][^>]*>([\s\S]*?)<\/span>/i)
+  );
+  var eachTitle = isbnScanner_stripTagsAndDecode_(
+    isbnScanner_firstCapture_(h1NoRuby, /<span[^>]*class=["'](?:[^"']*\s)?book-eachtitle(?:\s[^"']*)?["'][^>]*>([\s\S]*?)<\/span>/i)
+  );
+
+  var titleParts = [];
+  if (mainTitle) titleParts.push(mainTitle);
+  if (titleSuffix) titleParts.push(titleSuffix);
+  var title = titleParts.join(' ');
+
+  var subParts = [];
+  if (subTitle) subParts.push(subTitle);
+  if (eachTitle) subParts.push(eachTitle);
+  var subCombined = subParts.join(' ');
+
+  if (subCombined && title.indexOf(subCombined) === -1) {
+    title = title ? (title + ' : ' + subCombined) : subCombined;
+  }
+
+  if (!title) return null;
+
+  // 著者抽出（book-authors-section 内の data-book-author-name を順序維持で重複除去）
+  var authorSection = isbnScanner_firstCapture_(
+    html,
+    /(<section[^>]*class=["'][^"']*\bbook-authors-section\b[\s\S]*?<\/section>)/i
+  ) || html;
+
+  var authorList = [];
+  var authorRegex = /data-book-author-name=["']([^"']+)["']/gi;
+  var aMatch;
+  while ((aMatch = authorRegex.exec(authorSection)) !== null) {
+    var name = isbnScanner_cleanText_(isbnScanner_decodeEntities_(aMatch[1]));
+    if (name && authorList.indexOf(name) === -1) {
+      authorList.push(name);
+    }
+  }
+
+  // 出版社抽出（発売元ではなく発行元 imprint / hanmoto を優先）
+  var pubTag = isbnScanner_firstCapture_(html, /(<div[^>]*class=["'][^"']*\bbook-publishers\b[^>]*>)/i) || '';
+  var imprint = isbnScanner_decodeEntities_(isbnScanner_firstCapture_(pubTag, /data-book-imprint=["']([^"']*)["']/i));
+  var hanmoto = isbnScanner_decodeEntities_(isbnScanner_firstCapture_(pubTag, /data-book-hanmoto=["']([^"']*)["']/i));
+  var publisherAttr = isbnScanner_decodeEntities_(isbnScanner_firstCapture_(pubTag, /data-book-publisher=["']([^"']*)["']/i));
+  var publisher = isbnScanner_cleanText_(imprint || hanmoto || publisherAttr);
+
+  // 発売日抽出（書店発売日 date-book-sales ➔ OGP books:release_date ➔ 初版年月日 date-book-publish）
+  var salesDate = isbnScanner_firstCapture_(html, /date-book-sales=["']([^"']*)["']/i);
+  var metaRelDate = isbnScanner_firstCapture_(html, /<meta\s+property=["']books:release_date["']\s+content=["']([^"']*)["']/i);
+  var publishDate = isbnScanner_firstCapture_(html, /date-book-publish=["']([^"']*)["']/i);
+  var rawDate = salesDate || metaRelDate || publishDate || '';
+
+  // 書影URL抽出（ロゴ画像を除外）
+  var ogImg = isbnScanner_decodeEntities_(
+    isbnScanner_firstCapture_(html, /<meta\s+property=["']og:image["']\s+content=["']([^"']*)["']/i)
+  );
+  var cover = (ogImg && !/logo|noimage/i.test(ogImg)) ? ogImg : '';
+
+  return {
+    isbn: isbn13,
+    title: title,
+    author: authorList.join(' '),
+    publisher: publisher,
+    pubdate: isbnScanner_formatDateForSheet_(rawDate),
+    cover: cover,
+    hanmotoUrl: hanmotoUrl || ('https://www.hanmoto.com/bd/isbn/' + isbn13),
+    source: '版元ドットコム'
+  };
+}
+
+function isbnScanner_emptyBook_(isbn13) {
+  return {
+    isbn: isbn13,
+    title: '',
+    author: '',
+    publisher: '',
+    pubdate: '',
+    cover: '',
+    hanmotoUrl: 'https://www.hanmoto.com/bd/isbn/' + isbn13,
+    source: '版元ドットコム（未掲載）'
+  };
+}
+
+function isbnScanner_firstCapture_(text, regex) {
+  if (!text) return '';
+  var m = String(text).match(regex);
+  return (m && m[1]) ? m[1] : '';
+}
+
+function isbnScanner_stripTagsAndDecode_(html) {
+  if (!html) return '';
+  var noTags = String(html)
+    .replace(/<rt\b[^>]*>[\s\S]*?<\/rt>/gi, '')
+    .replace(/<rp\b[^>]*>[\s\S]*?<\/rp>/gi, '')
+    .replace(/<[^>]+>/g, '');
+  return isbnScanner_cleanText_(isbnScanner_decodeEntities_(noTags));
+}
+
+function isbnScanner_decodeEntities_(str) {
+  if (!str) return '';
+  return String(str)
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, function(_, dec) { return String.fromCharCode(parseInt(dec, 10)); })
+    .replace(/&#x([0-9a-fA-F]+);/g, function(_, hex) { return String.fromCharCode(parseInt(hex, 16)); });
+}
+
+/* ============================================================================
+ * 重複チェック・スプレッドシート・Notion API連携ヘルパー
+ * ============================================================================ */
+
+function isbnScanner_checkDuplicates_(isbn13, checkSheet, checkNotion) {
+  var props = PropertiesService.getScriptProperties();
+  var hasNotionConfig = !!(props.getProperty('NOTION_TOKEN') && props.getProperty('NOTION_DATABASE_ID'));
+
+  var duplicates = [];
+  var sheetDupRow = null;
+  if (checkSheet) {
+    try {
+      sheetDupRow = isbnScanner_findDuplicateInSheet_(isbn13);
+      if (sheetDupRow) {
+        duplicates.push('スプレッドシート（' + sheetDupRow + '行目）');
+      }
+    } catch (e) {}
+  }
+
+  var notionDupPageUrl = null;
+  if (checkNotion && hasNotionConfig) {
+    try {
+      notionDupPageUrl = isbnScanner_findDuplicateInNotion_(isbn13);
+      if (notionDupPageUrl) {
+        duplicates.push('Notion DB');
+      }
+    } catch (e) {}
+  }
+
+  var missingTargets = [];
+  if (checkSheet && !sheetDupRow) missingTargets.push('sheet');
+  if (checkNotion && hasNotionConfig && !notionDupPageUrl) missingTargets.push('notion');
+
+  return {
+    isDuplicate: duplicates.length > 0,
+    duplicates: duplicates,
+    missingTargets: missingTargets,
+    sheetRow: sheetDupRow,
+    notionUrl: notionDupPageUrl
+  };
+}
 
 function isbnScanner_verifySecret_(clientSecret) {
   var expected = PropertiesService.getScriptProperties().getProperty('APP_SECRET');
@@ -284,6 +558,7 @@ function isbnScanner_getConfigStatus_() {
   var parsedDbId = isbnScanner_extractNotionDatabaseId_(rawDb);
 
   return {
+    dataSource: 'https://www.hanmoto.com/',
     sheetConnected: sheetOk,
     sheetName: sheetName,
     notionConfigured: hasNotionToken && !!parsedDbId,
@@ -319,7 +594,7 @@ function isbnScanner_findDuplicateInSheet_(isbn13) {
     if (!raw) continue;
     var normalized = isbnScanner_normalizeToIsbn13_(raw);
     if (normalized && normalized === isbn13) {
-      return i + 2; // 実際の行番号
+      return i + 2;
     }
   }
   return null;
@@ -329,7 +604,7 @@ function isbnScanner_appendToSheet_(book) {
   var sheet = isbnScanner_getTargetSheet_();
   var nextRow = Math.max(sheet.getLastRow() + 1, 2);
   var isbnCell = sheet.getRange(nextRow, 1);
-  isbnCell.setNumberFormat('@'); // 先頭落ちや指数表記を防ぐため文字列書式に設定
+  isbnCell.setNumberFormat('@');
 
   var rowValues = [[
     book.isbn,
@@ -342,14 +617,9 @@ function isbnScanner_appendToSheet_(book) {
   return nextRow;
 }
 
-/**
- * Notion Database URL または ID から 32桁16進数の Database ID を安全に抽出
- * 例: https://www.notion.so/ws/1234567890abcdef1234567890abcdef?v=9999... -> 12345678-90ab-cdef-1234-567890abcdef
- */
 function isbnScanner_extractNotionDatabaseId_(input) {
   if (!input) return '';
   var withoutQuery = String(input).trim().split('?')[0].split('#')[0];
-  // パス末尾側からハイフン除去後に32桁hexとなる箇所を抽出
   var cleaned = withoutQuery.replace(/-/g, '');
   var match = cleaned.match(/([0-9a-fA-F]{32})$/);
   if (!match) {
@@ -399,9 +669,6 @@ function isbnScanner_notionRequest_(path, method, bodyObj) {
   return json;
 }
 
-/**
- * Notion DBのプロパティ構造を動的に読み取り、列名ゆらぎを吸収してマッピングを作成
- */
 function isbnScanner_getNotionSchema_(bypassCache) {
   var rawDb = PropertiesService.getScriptProperties().getProperty('NOTION_DATABASE_ID') || '';
   var dbId = isbnScanner_extractNotionDatabaseId_(rawDb);
@@ -478,8 +745,6 @@ function isbnScanner_findDuplicateInNotion_(isbn13) {
 
   var filter = null;
   if (isbnProp.type === 'rich_text') {
-    // 既存のハイフン付きISBN（例: 978-4-06-293657-6）とハイフンなし13桁の両方を検出可能にするため、
-    // まずは13桁完全一致と末尾4桁検索で候補を取得して正規化比較する
     var last4 = isbn13.slice(-4);
     filter = {
       or: [
@@ -597,67 +862,34 @@ function isbnScanner_assignNotionProperty_(targetObj, propMeta, textValue, isoDa
   }
 }
 
+/* ============================================================================
+ * ISBN・URL抽出および日付整形ヘルパー
+ * ============================================================================ */
+
 /**
- * 国立国会図書館サーチ (NDL OpenSearch RSS) による書誌情報補完
- * `<dc:title>` ではなく `<item><title>` を優先取得することでヨミガナ混入を防止する
+ * 版元ドットコムのURLや共有テキストが渡された場合もISBNを抽出して13桁へ正規化
  */
-function isbnScanner_lookupNdl_(isbn13) {
-  var url = 'https://ndlsearch.ndl.go.jp/api/opensearch?isbn=' + encodeURIComponent(isbn13);
-  var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
-  if (res.getResponseCode() !== 200) {
-    return null;
+function isbnScanner_extractOrNormalizeIsbn13_(rawInput) {
+  if (!rawInput) return '';
+  var text = String(rawInput).trim();
+
+  // hanmoto.com/bd/isbn/978... 等からの抽出
+  var urlMatch = text.match(/hanmoto\.com\/bd\/isbn\/([0-9Xx\-]+)/i);
+  if (urlMatch && urlMatch[1]) {
+    var fromUrl = isbnScanner_normalizeToIsbn13_(urlMatch[1]);
+    if (fromUrl) return fromUrl;
   }
 
-  var doc = XmlService.parse(res.getContentText());
-  var root = doc.getRootElement();
-  var channel = root.getChild('channel');
-  if (!channel) return null;
-
-  var items = channel.getChildren('item');
-  if (!items || items.length === 0) return null;
-
-  var item = items[0];
-  var nsDc = XmlService.getNamespace('dc', 'http://purl.org/dc/elements/1.1/');
-  var nsDcterms = XmlService.getNamespace('dcterms', 'http://purl.org/dc/terms/');
-  var nsDcndl = XmlService.getNamespace('dcndl', 'http://ndl.go.jp/dcndl/terms/');
-
-  var title = item.getChildText('title') || '';
-  var volume = item.getChildText('volume', nsDcndl) || '';
-  if (volume && title.indexOf(volume) === -1) {
-    title = title + ' ' + volume;
+  // 文中のISBN-13（ハイフン有無）抽出
+  var m13 = text.match(/97[89][0-9\-]{10,14}/);
+  if (m13) {
+    var norm13 = isbnScanner_normalizeToIsbn13_(m13[0]);
+    if (norm13) return norm13;
   }
 
-  var creators = item.getChildren('creator', nsDc) || [];
-  var authorList = [];
-  for (var i = 0; i < creators.length; i++) {
-    var c = isbnScanner_cleanAuthorName_(creators[i].getText());
-    if (c && authorList.indexOf(c) === -1) {
-      authorList.push(c);
-    }
-  }
-
-  var publisher = '';
-  var pubs = item.getChildren('publisher', nsDc);
-  if (pubs && pubs.length > 0) {
-    publisher = pubs[0].getText() || '';
-  }
-
-  var issued = item.getChildText('issued', nsDcterms) || item.getChildText('date', nsDc) || '';
-
-  return {
-    isbn: isbn13,
-    title: isbnScanner_cleanText_(title),
-    author: authorList.join(' '),
-    publisher: isbnScanner_cleanText_(publisher),
-    pubdate: isbnScanner_formatDateForSheet_(issued),
-    cover: 'https://ndlsearch.ndl.go.jp/thumbnail/' + isbn13 + '.jpg',
-    source: 'NDL'
-  };
+  return isbnScanner_normalizeToIsbn13_(text);
 }
 
-/**
- * ISBN-10 / ハイフン付きISBN-13 をすべてハイフンなし13桁ISBNへ正規化
- */
 function isbnScanner_normalizeToIsbn13_(raw) {
   if (!raw) return '';
   var s = String(raw)
@@ -702,16 +934,6 @@ function isbnScanner_isValidIsbn10_(s) {
   return sum % 11 === 0;
 }
 
-function isbnScanner_cleanAuthorName_(raw) {
-  if (!raw) return '';
-  return String(raw)
-    .replace(/,\s*\d{4}-\d{0,4}/g, '') // 生没年 ", 1957-" 等を除去
-    .replace(/[／\/]\s*(著|編|訳|監修|原作|作|絵|他|ほか)/g, ' ')
-    .replace(/,\s*/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 function isbnScanner_cleanText_(str) {
   if (!str) return '';
   return String(str).replace(/\s+/g, ' ').trim();
@@ -722,15 +944,12 @@ function isbnScanner_parseDateParts_(raw) {
   var s = String(raw).trim();
   if (!s || s === '日付不明') return null;
 
-  // YYYYMMDD (8桁)
   var m8 = s.match(/^(\d{4})(\d{2})(\d{2})$/);
   if (m8) return { y: m8[1], m: m8[2], d: m8[3] };
 
-  // YYYYMM (6桁)
   var m6 = s.match(/^(\d{4})(\d{2})$/);
   if (m6) return { y: m6[1], m: m6[2], d: '01' };
 
-  // YYYY/MM/DD, YYYY-MM-DD, YYYY.MM.DD, YYYY年M月D日
   var mFull = s.match(/(\d{4})\s*[\/\-.\年]\s*(\d{1,2})\s*[\/\-.\月]\s*(\d{1,2})/);
   if (mFull) {
     return {
@@ -740,7 +959,6 @@ function isbnScanner_parseDateParts_(raw) {
     };
   }
 
-  // YYYY/MM, YYYY-MM, YYYY.MM, YYYY年M月
   var mYm = s.match(/(\d{4})\s*[\/\-.\年]\s*(\d{1,2})/);
   if (mYm) {
     return {
@@ -750,7 +968,6 @@ function isbnScanner_parseDateParts_(raw) {
     };
   }
 
-  // YYYYのみ
   var mY = s.match(/^(\d{4})/);
   if (mY) {
     return { y: mY[1], m: '01', d: '01' };

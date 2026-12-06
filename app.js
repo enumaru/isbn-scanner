@@ -1,5 +1,5 @@
 /**
- * ISBN Book Scanner — Frontend Application (Android PWA + GAS Backend)
+ * ISBN Book Scanner — Frontend Application (版元ドットコム起点 / Android PWA + GAS)
  */
 
 const STORAGE_KEYS = {
@@ -57,6 +57,7 @@ const el = {
   loadingMessage: document.getElementById('loading-message'),
   bookCard: document.getElementById('book-card'),
   sourceBadge: document.getElementById('book-source-badge'),
+  hanmotoLink: document.getElementById('book-hanmoto-link'),
   isbnDisplay: document.getElementById('book-isbn-display'),
   coverImg: document.getElementById('book-cover-img'),
   coverEmpty: document.getElementById('book-cover-empty'),
@@ -103,7 +104,10 @@ function init() {
   updateStatusPill();
   bindEvents();
 
-  if (state.settings.gasUrl) {
+  const sharedIsbn = consumeIncomingShareParams();
+  if (sharedIsbn) {
+    onIsbnDetected(sharedIsbn, true);
+  } else if (state.settings.gasUrl) {
     verifyGasConnectionSilent();
   }
 }
@@ -180,6 +184,29 @@ function importSetupFromUrlHash() {
   } catch (_) {}
 }
 
+/**
+ * Android Chromeの「共有（Share）」メニューから版元ドットコムページ等が渡された場合にISBNを抽出
+ */
+function consumeIncomingShareParams() {
+  if (!location.search) return '';
+  try {
+    const params = new URLSearchParams(location.search);
+    const combined = [
+      params.get('isbn') || '',
+      params.get('url') || '',
+      params.get('text') || '',
+      params.get('title') || ''
+    ].join(' ');
+    const isbn13 = extractOrNormalizeIsbn13(combined);
+    if (isbn13 || params.has('url') || params.has('text') || params.has('isbn')) {
+      history.replaceState(null, '', location.pathname + location.hash);
+    }
+    return isbn13;
+  } catch (_) {
+    return '';
+  }
+}
+
 /* ============================================================================
  * Event Bindings
  * ============================================================================ */
@@ -213,9 +240,9 @@ function bindEvents() {
   el.manualForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const raw = el.manualIsbn.value.trim();
-    const isbn13 = normalizeToIsbn13(raw);
+    const isbn13 = extractOrNormalizeIsbn13(raw);
     if (!isbn13) {
-      showToast('⚠️ 有効な10桁または13桁のISBNを入力してください');
+      showToast('⚠️ 有効なISBN（10桁/13桁）または版元ドットコムの書籍URLを入力してください');
       return;
     }
     el.manualIsbn.value = '';
@@ -258,7 +285,7 @@ function setMode(mode) {
   if (mode === 'continuous') {
     hideBookCard();
     resumeScanning();
-    showToast('⚡ 連続自動保存モードに切り替えました');
+    showToast('⚡ 連続自動保存モード（版元ドットコム自動取得）');
   } else {
     showToast('📋 確認して保存モードに切り替えました');
   }
@@ -289,7 +316,6 @@ async function ensureBarcodeDetector() {
     } catch (_) {}
   }
 
-  // Fallback WASM polyfill for PC Chrome / iOS Safari / Firefox
   const mod = await import('https://fastly.jsdelivr.net/npm/barcode-detector@3/dist/es/ponyfill.min.js');
   state.detector = new mod.BarcodeDetector({ formats: ['ean_13'] });
   return state.detector;
@@ -327,7 +353,7 @@ async function startCamera() {
     state.candidateIsbn = '';
     state.candidateCount = 0;
     startScanLoop();
-  } catch (err) {
+  } catch (_) {
     showToast('⚠️ カメラを起動できませんでした。ブラウザのカメラ権限を確認してください。');
   } finally {
     el.btnStartCamera.disabled = false;
@@ -425,7 +451,6 @@ function startScanLoop() {
         processDetectedBarcodes(codes);
       }
     } catch (_) {
-      // Ignore transient frame errors
     } finally {
       busy = false;
     }
@@ -454,7 +479,6 @@ function processDetectedBarcodes(codes) {
     return;
   }
 
-  // 2フレーム連続一致で手ブレ誤読を完全排除
   if (state.candidateIsbn === matchedIsbn) {
     state.candidateCount += 1;
   } else {
@@ -494,209 +518,97 @@ function setScanHint(message, warn) {
 }
 
 /* ============================================================================
- * Book Lookup (openBD -> Google Books -> GAS NDL Fallback)
+ * 版元ドットコム起点：書誌取得・重複照会・保存フロー (GAS経由)
  * ============================================================================ */
 async function onIsbnDetected(isbn13, isManual) {
   if (!isManual) {
     notifyFeedback();
   }
 
-  if (state.mode === 'confirm') {
+  if (state.mode === 'confirm' || isManual) {
     state.scanningPaused = true;
   }
 
-  showLoading(`ISBN ${isbn13} の書籍情報を検索中...`);
+  // GAS未設定時は版元ドットコムへの直リンク付きカードを表示しつつ設定を案内
+  if (!state.settings.gasUrl) {
+    const bareBook = {
+      isbn: isbn13,
+      title: '',
+      author: '',
+      publisher: '',
+      pubdate: '',
+      cover: '',
+      hanmotoUrl: `https://www.hanmoto.com/bd/isbn/${isbn13}`,
+      source: 'GAS未設定'
+    };
+    state.currentBook = bareBook;
+    populateBookCard(bareBook, null);
+    openSettingsModal();
+    showToast('⚠️ 版元ドットコムから自動取得するにはGAS URLを設定してください');
+    return;
+  }
 
-  try {
-    const book = await lookupBookByIsbn(isbn13);
-    state.currentBook = book;
-
-    if (state.mode === 'continuous' && !isManual) {
-      if (!state.settings.gasUrl) {
-        hideLoading();
-        populateBookCard(book);
-        openSettingsModal();
-        showToast('⚠️ 先にGAS WebアプリURLを設定してください');
-        return;
-      }
-      showLoading(`「${book.title || isbn13}」を自動保存中...`);
-      await saveBookToBackend(book, { force: false, forceBoth: false, fromContinuous: true });
+  // 連続自動保存モード（GASへ1往復で「版元ドットコム取得 ➔ 重複判定 ➔ 両DB保存」まで完結）
+  if (state.mode === 'continuous' && !isManual) {
+    showLoading(`ISBN ${isbn13} を版元ドットコムから取得＆自動保存中...`);
+    try {
+      await saveBookToBackend({ isbn: isbn13 }, { force: false, forceBoth: false, fromContinuous: true });
+    } finally {
       hideLoading();
-    } else {
-      hideLoading();
-      populateBookCard(book);
     }
-  } catch (err) {
+    return;
+  }
+
+  // 確認モード（GAS経由で版元ドットコムから情報取得 ＋ 同時に既存登録の重複照会も実行）
+  showLoading(`版元ドットコムから ISBN ${isbn13} の情報を取得中...`);
+  try {
+    const res = await callGasPost({
+      action: 'lookup',
+      isbn: isbn13,
+      saveToSheet: state.settings.saveToSheet,
+      saveToNotion: state.settings.saveToNotion,
+      secret: state.settings.secret
+    });
+
     hideLoading();
-    showToast('⚠️ 書籍情報の検索中にエラーが発生しました');
+    if (!res || !res.ok) {
+      showToast(`❌ 取得エラー: ${res?.error || 'GAS応答エラー'}`);
+      resumeScanning();
+      return;
+    }
+
+    const book = res.book || {
+      isbn: isbn13,
+      title: '',
+      author: '',
+      publisher: '',
+      pubdate: '',
+      cover: '',
+      hanmotoUrl: `https://www.hanmoto.com/bd/isbn/${isbn13}`,
+      source: '版元ドットコム（未掲載）'
+    };
+    state.currentBook = book;
+    populateBookCard(book, res.duplicateInfo || null);
+
+    if (!res.found) {
+      showToast('ℹ️ 版元ドットコムに該当ページが見つかりませんでした（手入力で保存可能です）');
+    }
+  } catch (_) {
+    hideLoading();
+    showToast('❌ GASへの通信に失敗しました。設定画面で接続テストを確認してください。');
     resumeScanning();
   }
 }
 
-async function lookupBookByIsbn(isbn13) {
-  let result = {
-    isbn: isbn13,
-    title: '',
-    author: '',
-    publisher: '',
-    pubdate: '',
-    cover: '',
-    source: '未登録・手入力'
-  };
-
-  // 1. openBD API (高速・高精度・ヨミガナ混入なし)
-  try {
-    const res = await fetch(`https://api.openbd.jp/v1/get?isbn=${isbn13}`);
-    if (res.ok) {
-      const arr = await res.json();
-      const data = arr && arr[0];
-      if (data) {
-        const parsed = parseOpenBdItem(data, isbn13);
-        result = mergeBookFields(result, parsed, 'openBD');
-      }
-    }
-  } catch (_) {}
-
-  // 2. Google Books API (openBD未収録本や書影欠損時の補完)
-  if (!result.title || !result.cover || !result.pubdate) {
-    try {
-      const gRes = await fetch(`https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn13}`);
-      if (gRes.ok) {
-        const gJson = await gRes.json();
-        if (gJson.items && gJson.items.length > 0) {
-          const parsedG = parseGoogleBooksItem(gJson.items[0], isbn13);
-          result = mergeBookFields(result, parsedG, result.title ? result.source : 'Google Books');
-        }
-      }
-    } catch (_) {}
-  }
-
-  // 3. GAS経由 国立国会図書館サーチ (NDL OpenSearch) フォールバック（タイトル未取得または発売日欠損時）
-  if ((!result.title || !result.pubdate) && state.settings.gasUrl) {
-    try {
-      const ndlRes = await callGasPost({
-        action: 'lookup',
-        isbn: isbn13,
-        secret: state.settings.secret
-      });
-      if (ndlRes && ndlRes.ok && ndlRes.found && ndlRes.book) {
-        result = mergeBookFields(result, ndlRes.book, '国立国会図書館');
-      }
-    } catch (_) {}
-  }
-
-  // 書影がない場合は国会図書館サムネイルURLを候補に設定（存在しない場合はonerrorで非表示）
-  if (!result.cover) {
-    result.cover = `https://ndlsearch.ndl.go.jp/thumbnail/${isbn13}.jpg`;
-  }
-
-  return result;
-}
-
-function parseOpenBdItem(data, isbn13) {
-  const summary = data.summary || {};
-  const onix = data.onix || {};
-  const hanmoto = data.hanmoto || {};
-
-  // Title + Subtitle without transcription/collationkey
-  let title = '';
-  const titleDetail = onix?.DescriptiveDetail?.TitleDetail;
-  if (titleDetail) {
-    const elements = Array.isArray(titleDetail.TitleElement)
-      ? titleDetail.TitleElement
-      : titleDetail.TitleElement
-        ? [titleDetail.TitleElement]
-        : [];
-    const mainEl = elements.find((e) => e.TitleElementLevel === '01') || elements[0];
-    if (mainEl && mainEl.TitleText && mainEl.TitleText.content) {
-      title = String(mainEl.TitleText.content).trim();
-      const sub = mainEl.Subtitle && mainEl.Subtitle.content ? String(mainEl.Subtitle.content).trim() : '';
-      if (sub && !title.includes(sub)) {
-        title = `${title} : ${sub}`;
-      }
-    }
-  }
-  if (!title && summary.title) {
-    title = String(summary.title).trim();
-  }
-
-  // Contributors
-  let author = '';
-  const contributors = onix?.DescriptiveDetail?.Contributor;
-  if (Array.isArray(contributors) && contributors.length > 0) {
-    const names = contributors
-      .map((c) => (c?.PersonName?.content ? cleanAuthorName(c.PersonName.content) : ''))
-      .filter(Boolean);
-    if (names.length > 0) {
-      author = [...new Set(names)].join(' ');
-    }
-  }
-  if (!author && summary.author) {
-    author = cleanAuthorName(summary.author);
-  }
-
-  // Release Date (summary.pubdate -> onix PublishingDate -> hanmoto.dateshuppan)
-  let rawPubdate = summary.pubdate || '';
-  if (!rawPubdate) {
-    const pubDates = onix?.PublishingDetail?.PublishingDate;
-    if (Array.isArray(pubDates) && pubDates.length > 0) {
-      const mainDate = pubDates.find((d) => d.PublishingDateRole === '01') || pubDates[0];
-      rawPubdate = mainDate?.Date || '';
-    }
-  }
-  if (!rawPubdate && hanmoto.dateshuppan) {
-    rawPubdate = hanmoto.dateshuppan;
-  }
-
-  const publisher = (summary.publisher || '').trim();
-  const pubdate = formatSheetDate(rawPubdate);
-  const cover = (summary.cover || '').trim();
-
-  return { isbn: isbn13, title, author, publisher, pubdate, cover };
-}
-
-function parseGoogleBooksItem(item, isbn13) {
-  const info = item.volumeInfo || {};
-  let title = (info.title || '').trim();
-  if (info.subtitle && !title.includes(info.subtitle)) {
-    title = `${title} : ${info.subtitle.trim()}`;
-  }
-  const author = Array.isArray(info.authors) ? info.authors.map(cleanAuthorName).join(' ') : '';
-  const publisher = (info.publisher || '').trim();
-  const pubdate = formatSheetDate(info.publishedDate || '');
-  let cover = info.imageLinks?.thumbnail || info.imageLinks?.smallThumbnail || '';
-  if (cover.startsWith('http://')) {
-    cover = cover.replace('http://', 'https://');
-  }
-  return { isbn: isbn13, title, author, publisher, pubdate, cover };
-}
-
-function mergeBookFields(base, incoming, newSource) {
-  return {
-    isbn: base.isbn,
-    title: base.title || incoming.title || '',
-    author: base.author || incoming.author || '',
-    publisher: base.publisher || incoming.publisher || '',
-    pubdate: base.pubdate || incoming.pubdate || '',
-    cover: base.cover || incoming.cover || '',
-    source: !base.title && incoming.title ? newSource : base.source
-  };
-}
-
-/* ============================================================================
- * Book Card & Saving to GAS Backend
- * ============================================================================ */
-function populateBookCard(book) {
-  el.sourceBadge.textContent = book.source || '取得結果';
+function populateBookCard(book, duplicateInfo) {
+  el.sourceBadge.textContent = book.source || '版元ドットコム';
+  el.hanmotoLink.href = book.hanmotoUrl || `https://www.hanmoto.com/bd/isbn/${book.isbn}`;
   el.isbnDisplay.textContent = book.isbn;
   el.fieldTitle.value = book.title || '';
   el.fieldAuthor.value = book.author || '';
   el.fieldPublisher.value = book.publisher || '';
   el.fieldPubdate.value = book.pubdate || '';
   el.fieldIsbn.value = book.isbn;
-
-  el.duplicateAlert.classList.add('hidden');
-  el.btnSaveMissing.classList.add('hidden');
 
   if (book.cover) {
     el.coverImg.src = book.cover;
@@ -707,8 +619,32 @@ function populateBookCard(book) {
     el.coverEmpty.classList.remove('hidden');
   }
 
+  renderDuplicateBanner(duplicateInfo);
+
   el.bookCard.classList.remove('hidden');
   el.bookCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function renderDuplicateBanner(dupInfo) {
+  if (!dupInfo || !dupInfo.isDuplicate) {
+    el.duplicateAlert.classList.add('hidden');
+    el.btnSaveMissing.classList.add('hidden');
+    el.btnSaveBook.classList.remove('hidden');
+    return;
+  }
+
+  const where = Array.isArray(dupInfo.duplicates) ? dupInfo.duplicates.join(' / ') : '登録済み';
+  el.duplicateMessage.textContent = `⚠️ すでに登録されています：${where}`;
+
+  if (Array.isArray(dupInfo.missingTargets) && dupInfo.missingTargets.length > 0) {
+    const label = dupInfo.missingTargets.includes('notion') ? 'Notion DBのみ追加する' : 'シートのみ追加する';
+    el.btnSaveMissing.textContent = label;
+    el.btnSaveMissing.classList.remove('hidden');
+  } else {
+    el.btnSaveMissing.classList.add('hidden');
+  }
+
+  el.duplicateAlert.classList.remove('hidden');
 }
 
 function hideBookCard() {
@@ -759,20 +695,18 @@ async function saveBookToBackend(book, { force, forceBoth, fromContinuous }) {
       book
     });
 
+    const resolvedBook = res.book || book;
+
     if (res.status === 'duplicate') {
-      addHistoryItem(book, 'dup', res.message || '登録済み', res.notionUrl);
+      addHistoryItem(resolvedBook, 'dup', res.message || '登録済み', res.notionUrl);
       if (fromContinuous) {
-        showToast(`⚠️ 登録済みスキップ: ${book.title || book.isbn}`);
+        showToast(`⚠️ 登録済みスキップ: ${resolvedBook.title || resolvedBook.isbn}`);
       } else {
-        el.duplicateMessage.textContent = `⚠️ ${res.message}`;
-        if (Array.isArray(res.missingTargets) && res.missingTargets.length > 0) {
-          const targetLabel = res.missingTargets.includes('notion') ? 'Notion DBのみ追加する' : 'シートのみ追加する';
-          el.btnSaveMissing.textContent = targetLabel;
-          el.btnSaveMissing.classList.remove('hidden');
-        } else {
-          el.btnSaveMissing.classList.add('hidden');
-        }
-        el.duplicateAlert.classList.remove('hidden');
+        renderDuplicateBanner({
+          isDuplicate: true,
+          duplicates: res.duplicates || [],
+          missingTargets: res.missingTargets || []
+        });
       }
       return;
     }
@@ -789,21 +723,21 @@ async function saveBookToBackend(book, { force, forceBoth, fromContinuous }) {
           : '';
 
       addHistoryItem(
-        res.book || book,
+        resolvedBook,
         partialWarn ? 'dup' : 'ok',
         savedParts.join(' + ') || '保存完了',
         res.results?.notion?.pageUrl || null
       );
 
-      showToast(`✅ 保存完了: ${savedParts.join('・')} ${partialWarn}`);
+      showToast(`✅ 保存完了（${resolvedBook.title || resolvedBook.isbn}）${partialWarn}`);
       hideBookCard();
       resumeScanning();
       return;
     }
 
-    addHistoryItem(book, 'err', res.error || '保存エラー', null);
+    addHistoryItem(resolvedBook, 'err', res.error || '保存エラー', null);
     showToast(`❌ エラー: ${res.error || '保存に失敗しました'}`);
-  } catch (err) {
+  } catch (_) {
     addHistoryItem(book, 'err', '通信エラー', null);
     showToast('❌ GASへの通信に失敗しました。URLまたはデプロイ設定を確認してください。');
   }
@@ -881,13 +815,13 @@ async function handleTestGasConnection() {
     }
     const st = res.status || {};
     const lines = [
-      `✅ GAS接続成功`,
+      `✅ GAS接続成功（取得元: 版元ドットコム）`,
       `・スプレッドシート: ${st.sheetConnected ? `OK（${st.sheetName}）` : '未検出'}`,
       `・Notion DB設定: ${st.notionConfigured ? 'OK（設定済み）' : '未設定（GASのスクリプトプロパティを確認）'}`
     ];
     showTestResult(lines.join('\n'));
-    updateStatusPill('ok', st.notionConfigured ? '連携OK（Notion＋シート）' : '連携OK（シートのみ）');
-  } catch (err) {
+    updateStatusPill('ok', st.notionConfigured ? '版元ドットコム ➔ Notion＋シート' : '版元ドットコム ➔ シート');
+  } catch (_) {
     showTestResult('❌ 接続失敗：GASのデプロイ設定で「アクセスできるユーザー：全員」になっているか確認してください。');
     updateStatusPill('error', 'GAS接続失敗');
   } finally {
@@ -904,7 +838,7 @@ async function verifyGasConnectionSilent() {
     });
     if (res && res.ok) {
       const st = res.status || {};
-      updateStatusPill('ok', st.notionConfigured ? '連携OK（Notion＋シート）' : '連携OK（シート）');
+      updateStatusPill('ok', st.notionConfigured ? '版元ドットコム ➔ Notion＋シート' : '版元ドットコム ➔ シート');
     } else {
       updateStatusPill('error', '認証エラー');
     }
@@ -969,6 +903,7 @@ function addHistoryItem(book, statusType, badgeLabel, notionUrl) {
     statusType,
     badgeLabel,
     notionUrl: notionUrl || null,
+    hanmotoUrl: `https://www.hanmoto.com/bd/isbn/${book.isbn}`,
     at: new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })
   });
   state.history = state.history.slice(0, 30);
@@ -991,8 +926,13 @@ function renderHistory() {
     const infoDiv = document.createElement('div');
     infoDiv.className = 'history-info';
 
-    const titleEl = document.createElement('div');
+    const titleEl = document.createElement('a');
     titleEl.className = 'history-book-title';
+    titleEl.href = item.hanmotoUrl || `https://www.hanmoto.com/bd/isbn/${item.isbn}`;
+    titleEl.target = '_blank';
+    titleEl.rel = 'noopener noreferrer';
+    titleEl.style.color = 'inherit';
+    titleEl.style.textDecoration = 'none';
     titleEl.textContent = item.title;
 
     const metaEl = document.createElement('div');
@@ -1039,7 +979,7 @@ function notifyFeedback() {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(1046.5, ctx.currentTime); // C6 crisp scan beep
+    osc.frequency.setValueAtTime(1046.5, ctx.currentTime);
     gain.gain.setValueAtTime(0.08, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.11);
     osc.connect(gain);
@@ -1070,8 +1010,29 @@ function showToast(msg) {
 }
 
 /* ============================================================================
- * ISBN & Text Normalization Helpers
+ * ISBN & Hanmoto URL Normalization Helpers
  * ============================================================================ */
+export function extractOrNormalizeIsbn13(rawInput) {
+  if (!rawInput) return '';
+  const text = String(rawInput).trim();
+
+  // 版元ドットコムURL (https://www.hanmoto.com/bd/isbn/978...) から抽出
+  const urlMatch = text.match(/hanmoto\.com\/bd\/isbn\/([0-9Xx\-]+)/i);
+  if (urlMatch && urlMatch[1]) {
+    const fromUrl = normalizeToIsbn13(urlMatch[1]);
+    if (fromUrl) return fromUrl;
+  }
+
+  // 共有テキスト内のISBN-13を抽出
+  const m13 = text.match(/97[89][0-9\-]{10,14}/);
+  if (m13) {
+    const norm13 = normalizeToIsbn13(m13[0]);
+    if (norm13) return norm13;
+  }
+
+  return normalizeToIsbn13(text);
+}
+
 export function normalizeToIsbn13(raw) {
   if (!raw) return '';
   const s = String(raw)
@@ -1113,39 +1074,4 @@ export function isValidIsbn10(s) {
   }
   sum += s[9] === 'X' ? 10 : Number(s[9]);
   return sum % 11 === 0;
-}
-
-export function cleanAuthorName(raw) {
-  if (!raw) return '';
-  return String(raw)
-    .replace(/,\s*\d{4}-\d{0,4}/g, '')
-    .replace(/[／\/]\s*(著|編|訳|監修|原作|作|絵|他|ほか)/g, ' ')
-    .replace(/,\s*/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-export function formatSheetDate(raw) {
-  if (!raw) return '';
-  const s = String(raw).trim();
-  const m8 = s.match(/^(\d{4})(\d{2})(\d{2})$/);
-  if (m8) return `${m8[1]}/${m8[2]}/${m8[3]}`;
-
-  const m6 = s.match(/^(\d{4})(\d{2})$/);
-  if (m6) return `${m6[1]}/${m6[2]}/01`;
-
-  const mFull = s.match(/(\d{4})\s*[\/\-.\年]\s*(\d{1,2})\s*[\/\-.\月]\s*(\d{1,2})/);
-  if (mFull) {
-    return `${mFull[1]}/${mFull[2].padStart(2, '0')}/${mFull[3].padStart(2, '0')}`;
-  }
-
-  const mYm = s.match(/(\d{4})\s*[\/\-.\年]\s*(\d{1,2})/);
-  if (mYm) {
-    return `${mYm[1]}/${mYm[2].padStart(2, '0')}/01`;
-  }
-
-  const mY = s.match(/^(\d{4})$/);
-  if (mY) return `${mY[1]}/01/01`;
-
-  return s;
 }
