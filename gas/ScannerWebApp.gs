@@ -996,3 +996,11 @@ function isbnScanner_jsonResponse_(obj) {
     .createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
 }
+
+/**
+ * 初期選択関数 `myFunction` のまま実行ボタンを押した場合でもエラーにならないためのラッパー
+ */
+function myFunction() {
+  return isbnScanner_testConnection();
+}
+
