@@ -6,71 +6,51 @@
  * ・「表紙」列へ版元ドットコムまたはAmazon高画質書影URLを自動セット
  * ・タイトル＋著者から紙版の13桁ISBN・出版社・発売日（版元ドットコム優先）を逆引き補完
  * ・漫画（コミック）および雑誌を3段階フィルタで自動除外
+ * ・定期同期：GAS左メニュー「⏰ トリガー」から `kindle_syncFromGmail` を「日付ベースのタイマー（24時間おき）」に設定
  */
 
 var KINDLE_SYNC_CONFIG = {
   PROCESSED_IDS_KEY: 'KINDLE_PROCESSED_GMAIL_IDS_V1',
-  MAX_STORED_IDS: 300,
-  GMAIL_QUERY: 'from:(digital-no-reply@amazon.co.jp OR auto-confirm@amazon.co.jp OR order-update@amazon.co.jp) (Kindle OR デジタル OR コンテンツ)'
+  MAX_STORED_IDS: 400,
+  // 物理商品(auto-confirm@amazon.co.jp)を除外し、Kindleデジタル注文専用アドレスのみを対象にする
+  GMAIL_QUERY: 'from:digital-no-reply@amazon.co.jp'
 };
 
 /**
- * 【調査用】Gmail内のAmazon Kindle関連メールの形式・書名記載有無を確認する関数
- * GASエディタ上部で `kindle_inspectGmailOrders` を選択して「実行」してください。
+ * 【調査・抽出確認用】Gmail内のKindleデジタル注文メールから抽出される書籍と漫画除外判定をテスト表示（Notionへの書き込みなし）
  */
 function kindle_inspectGmailOrders() {
-  var queries = [
-    'from:digital-no-reply@amazon.co.jp',
-    'from:auto-confirm@amazon.co.jp Kindle',
-    'from:amazon.co.jp ("Kindle" OR "デジタル注文" OR "コンテンツと端末の管理")'
-  ];
+  var threads = GmailApp.search(KINDLE_SYNC_CONFIG.GMAIL_QUERY, 0, 8);
+  Logger.log('=== Kindle注文メール検出スレッド数: ' + threads.length + ' ===');
 
-  for (var qIdx = 0; qIdx < queries.length; qIdx++) {
-    var q = queries[qIdx];
-    var threads = GmailApp.search(q, 0, 5);
-    Logger.log('=== クエリ [' + q + '] ヒット件数: ' + threads.length + ' ===');
+  for (var i = 0; i < threads.length; i++) {
+    var msg = threads[i].getMessages()[0];
+    var parsedItems = kindle_extractBooksFromEmail_(msg);
+    var preview = parsedItems.map(function(it) {
+      var check = kindle_checkItemExclusion_(it);
+      return {
+        asin: it.asin,
+        title: it.title,
+        hasCover: !!it.cover,
+        excluded: check.excluded,
+        excludeReason: check.reason || '✅ 取込対象（一般書籍）'
+      };
+    });
 
-    for (var i = 0; i < threads.length; i++) {
-      var msgs = threads[i].getMessages();
-      var msg = msgs[0];
-      var plain = msg.getPlainBody() || '';
-      var html = msg.getBody() || '';
-      var parsedItems = kindle_extractBooksFromEmail_(msg);
-
-      // HTML内のdp/ASINやgp/product/ASINパターンを確認
-      var asinLinks = [];
-      var linkRe = /(?:dp|gp\/product|d)\/(B0[0-9A-Z]{8})/gi;
-      var m;
-      while ((m = linkRe.exec(html + '\n' + plain)) !== null) {
-        if (asinLinks.indexOf(m[1].toUpperCase()) === -1) {
-          asinLinks.push(m[1].toUpperCase());
-        }
-      }
-
-      // 個人情報を除いた本文先頭・書籍周辺の抜粋
-      var cleanedSnippet = plain
-        .replace(/注文番号[^\r\n]*/g, '[注文番号省略]')
-        .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]')
-        .replace(/\s+/g, ' ')
-        .slice(0, 450);
-
-      Logger.log(JSON.stringify({
-        date: Utilities.formatDate(msg.getDate(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm'),
-        from: msg.getFrom(),
-        subject: msg.getSubject(),
-        detectedAsins: asinLinks,
-        extractedBooks: parsedItems,
-        plainSnippet: cleanedSnippet
-      }, null, 2));
-    }
+    Logger.log(JSON.stringify({
+      date: Utilities.formatDate(msg.getDate(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm'),
+      subject: msg.getSubject(),
+      extractedCount: preview.length,
+      items: preview
+    }, null, 2));
   }
 }
 
 /**
- * 【定期自動実行用】GmailのKindle注文メールから未処理の書籍を検出し、漫画・雑誌を除いてNotionへ追加
+ * 【24時間おき定期実行用】GmailのKindle注文メールから未処理の書籍を検出し、漫画・雑誌を除いてNotionへ追加
  */
 function kindle_syncFromGmail(maxThreads) {
-  var limit = maxThreads || 15;
+  var limit = (typeof maxThreads === 'number' && maxThreads > 0) ? maxThreads : 20;
   var props = PropertiesService.getScriptProperties();
   var processedRaw = props.getProperty(KINDLE_SYNC_CONFIG.PROCESSED_IDS_KEY) || '[]';
   var processedIds = [];
@@ -124,31 +104,12 @@ function kindle_syncFromGmail(maxThreads) {
 }
 
 /**
- * 【24時間おき（1日1回）の自動同期トリガーを設定】
- * 一度実行すると、以後24時間ごとに `kindle_syncFromGmail` がバックグラウンドで自動実行されます。
- */
-function kindle_setupDailyTrigger() {
-  var triggers = ScriptApp.getProjectTriggers();
-  for (var i = 0; i < triggers.length; i++) {
-    if (triggers[i].getHandlerFunction() === 'kindle_syncFromGmail') {
-      ScriptApp.deleteTrigger(triggers[i]);
-    }
-  }
-  ScriptApp.newTrigger('kindle_syncFromGmail')
-    .timeBased()
-    .everyDays(1)
-    .create();
-  Logger.log('✅ 24時間おき（1日1回）の Gmail Kindle自動同期トリガーを設定しました。');
-}
-
-/**
  * Webアプリ（ブックマークレット / Kindle一括取込画面）からのPOSTアクションハンドラ
  */
 function kindle_handleWebAction_(action, payload) {
   var items = Array.isArray(payload.items) ? payload.items : [];
 
   if (action === 'kindle_classify') {
-    // Notion書き込み前の高速プレビュー分類（Amazon公式mangaフラグ＋タイトル・著者による漫画・雑誌自動仕分け）
     var classified = items.map(function(item) {
       var check = kindle_checkItemExclusion_(item);
       return {
@@ -167,7 +128,6 @@ function kindle_handleWebAction_(action, payload) {
   }
 
   if (action === 'kindle_import') {
-    // 選択されたKindle本を書誌逆引き＋漫画/雑誌精密除外＋重複チェックのうえNotion DBのみへ保存
     var result = kindle_processAndSaveBooks_(items, {
       dryRun: payload.dryRun === true,
       skipFilter: payload.skipFilter === true
@@ -182,7 +142,7 @@ function kindle_handleWebAction_(action, payload) {
   }
 
   if (action === 'kindle_sync_gmail') {
-    var syncRes = kindle_syncFromGmail(payload.maxThreads || 10);
+    var syncRes = kindle_syncFromGmail(payload.maxThreads || 20);
     return { ok: true, summary: syncRes };
   }
 
@@ -190,11 +150,16 @@ function kindle_handleWebAction_(action, payload) {
 }
 
 /* ============================================================================
- * 1. Gmail 注文確認メールからの書籍情報（書名・著者・ASIN・表紙）抽出
+ * 1. Gmail 注文確認メール（digital-no-reply@amazon.co.jp）からの書籍抽出
  * ============================================================================ */
 
 function kindle_extractBooksFromEmail_(msg) {
-  var subject = msg.getSubject() || '';
+  var fromAddr = String(msg.getFrom() || '');
+  // 物理商品の注文メール（auto-confirm@amazon.co.jp等）は対象外
+  if (fromAddr.toLowerCase().indexOf('digital-no-reply@amazon.co.jp') === -1) {
+    return [];
+  }
+
   var plain = msg.getPlainBody() || '';
   var html = msg.getBody() || '';
   var mailDate = Utilities.formatDate(msg.getDate(), 'Asia/Tokyo', 'yyyy/MM/dd');
@@ -202,85 +167,60 @@ function kindle_extractBooksFromEmail_(msg) {
   var books = [];
   var seenKeys = {};
 
-  // パターンA: HTML内のAmazon商品リンク（ASIN B0... とアンカーテキスト書名）から抽出
-  // Amazon注文メールでは同じASINに対して画像リンクとテキストリンクが並ぶため、テキストを持つリンクを優先抽出
-  var anchorRe = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
-  var aMatch;
-  while ((aMatch = anchorRe.exec(html)) !== null) {
-    var href = isbnScanner_decodeEntities_(aMatch[1]);
-    var decodedHref = href;
-    try {
-      // AmazonメールのトラッキングURL (gp/r.html?...U=https%3A%2F%2Fwww.amazon.co.jp%2Fdp%2FB0...) を展開
-      var uParam = href.match(/[?&]U=([^&]+)/);
-      if (uParam && uParam[1]) {
-        decodedHref = decodeURIComponent(uParam[1]);
-      }
-    } catch (e) {}
-
-    var asinMatch = decodedHref.match(/(?:\/dp\/|\/gp\/product\/|\/d\/)(B0[0-9A-Z]{8})\b/i);
-    if (!asinMatch) continue;
-
-    var asin = asinMatch[1].toUpperCase();
-    var innerHtml = aMatch[2] || '';
-    var textTitle = isbnScanner_stripTagsAndDecode_(innerHtml);
-
-    // ボタン文言やURLそのものは除外
-    if (!textTitle || textTitle.length < 2) continue;
-    if (/^(注文の詳細|コンテンツと端末の管理|Kindle本を読む|レビューを書く|詳細を見る|こちら|Amazon\.co\.jp)/i.test(textTitle)) {
-      continue;
-    }
-    if (/^https?:\/\//i.test(textTitle)) continue;
-
-    if (!seenKeys[asin]) {
-      seenKeys[asin] = true;
+  // パターン1（Amazon.co.jp現行デジタル注文メール標準形式・複数冊まとめ買い完全対応）:
+  // "My alt (https://www.amazon.co.jp/dp/B0FCV997XS/ref=TE_DP) そして誰もゆとらなくなった (文春文庫) 販売者: 株式会社 文藝春秋"
+  var dpBlockRe = /\(https?:\/\/www\.amazon\.co\.jp\/(?:dp|gp\/product|d)\/(B0[0-9A-Z]{8})[^\)]*\)\s*([\s\S]+?)\s*販売者:/gi;
+  var pMatch;
+  while ((pMatch = dpBlockRe.exec(plain)) !== null) {
+    var asin1 = pMatch[1].toUpperCase();
+    var title1 = isbnScanner_cleanText_(pMatch[2]);
+    if (title1 && title1.length >= 2 && !seenKeys[asin1]) {
+      seenKeys[asin1] = true;
       books.push({
-        asin: asin,
-        title: textTitle,
+        asin: asin1,
+        title: title1,
         author: '',
-        cover: kindle_findCoverNearAsinInHtml_(html, asin),
+        cover: kindle_findCoverNearAsinInHtml_(html, asin1),
         acquiredDate: mailDate
       });
     }
   }
 
-  // パターンB: 件名「Amazon.co.jpでのご注文「〇〇」」やプレーンテキストからのフォールバック抽出
+  // パターン2（HTMLアンカーテキストに書名が入っている旧/別テンプレート用フォールバック）
   if (books.length === 0) {
-    // プレーンテキストの「商品名 / 販売: ...」ブロック解析
-    var lines = plain.split(/\r?\n/).map(function(l) { return l.trim(); });
-    for (var i = 0; i < lines.length; i++) {
-      var line = lines[i];
-      // 例: [Kindle版] が付く行や、直後に「販売: Amazon Services International」がある行
-      if (/\[Kindle版\]|Kindle版（電子書籍）/.test(line)) {
-        var cleanT = line.replace(/\[Kindle版\]|Kindle版（電子書籍）/g, '').trim();
-        if (cleanT && cleanT.length >= 2 && !seenKeys[cleanT]) {
-          seenKeys[cleanT] = true;
-          var nextAuthor = '';
-          if (i + 1 < lines.length && lines[i + 1].length < 40 && !/^(販売|価格|￥|¥|数量|注文)/.test(lines[i + 1])) {
-            nextAuthor = lines[i + 1];
-          }
-          books.push({
-            asin: '',
-            title: cleanT,
-            author: nextAuthor,
-            cover: '',
-            acquiredDate: mailDate
-          });
+    var anchorRe = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    var aMatch;
+    while ((aMatch = anchorRe.exec(html)) !== null) {
+      var href = isbnScanner_decodeEntities_(aMatch[1]);
+      var decodedHref = href;
+      try {
+        var uParam = href.match(/[?&]U=([^&]+)/);
+        if (uParam && uParam[1]) {
+          decodedHref = decodeURIComponent(uParam[1]);
         }
-      }
-    }
-  }
+      } catch (e) {}
 
-  // パターンC: 件名に書名が含まれる場合（例: Amazon.co.jp ご注文の確認 「...」）
-  if (books.length === 0) {
-    var subjBook = subject.match(/「([^」]{2,120})」/);
-    if (subjBook && subjBook[1] && !/注文|配送|支払い/.test(subjBook[1])) {
-      books.push({
-        asin: '',
-        title: subjBook[1].trim(),
-        author: '',
-        cover: '',
-        acquiredDate: mailDate
-      });
+      var asinMatch = decodedHref.match(/(?:\/dp\/|\/gp\/product\/|\/d\/)(B0[0-9A-Z]{8})\b/i);
+      if (!asinMatch) continue;
+
+      var asin2 = asinMatch[1].toUpperCase();
+      var textTitle = isbnScanner_stripTagsAndDecode_(aMatch[2] || '');
+      if (!textTitle || textTitle.length < 2 || /^My alt$/i.test(textTitle)) continue;
+      if (/^(注文の詳細|コンテンツと端末の管理|Kindle本を読む|レビューを書く|詳細を見る|こちら|Amazon\.co\.jp)/i.test(textTitle)) {
+        continue;
+      }
+      if (/^https?:\/\//i.test(textTitle)) continue;
+
+      if (!seenKeys[asin2]) {
+        seenKeys[asin2] = true;
+        books.push({
+          asin: asin2,
+          title: textTitle,
+          author: '',
+          cover: kindle_findCoverNearAsinInHtml_(html, asin2),
+          acquiredDate: mailDate
+        });
+      }
     }
   }
 
@@ -291,14 +231,13 @@ function kindle_findCoverNearAsinInHtml_(html, asin) {
   if (!html || !asin) return '';
   var idx = html.indexOf(asin);
   if (idx === -1) return '';
-  var windowHtml = html.slice(Math.max(0, idx - 1200), Math.min(html.length, idx + 1200));
+  var windowHtml = html.slice(Math.max(0, idx - 1500), Math.min(html.length, idx + 1500));
   var imgMatch = windowHtml.match(/https:\/\/m\.media-amazon\.com\/images\/I\/[^"'\s>]+/i);
   return imgMatch ? kindle_upgradeAmazonImageUrl_(imgMatch[0]) : '';
 }
 
 function kindle_upgradeAmazonImageUrl_(url) {
   if (!url) return '';
-  // サムネイル修飾子 (._SY160_. / ._SX300_QL70_. 等) を除去して高解像度書影にする
   return String(url)
     .trim()
     .replace(/\._[A-Z0-9,_]+_\.(jpg|jpeg|png|webp)/i, '.$1');
@@ -337,7 +276,6 @@ function kindle_checkItemExclusion_(item) {
 
 function kindle_checkTitleExclusion_(rawTitle, rawAuthor) {
   var title = String(rawTitle || '').trim();
-  var author = String(rawAuthor || '').trim();
   if (!title) return { excluded: true, reason: 'タイトル空欄' };
 
   // 1) 雑誌の明確な特徴
@@ -357,16 +295,17 @@ function kindle_checkTitleExclusion_(rawTitle, rawAuthor) {
     }
   }
 
-  // 2) 漫画・コミックレーベルおよび分冊/単話表記
+  // 2) 漫画・コミックレーベルおよび分冊/単話/マンガ入門書表記
   var comicPatterns = [
     /コミックス|コミック|COMICS|COMIX/i,
+    /^(?:マンガ|まんが|漫画)(?:で|版|\s|　)/,
     /[\[【（(][^\]】）)]*(?:マンガ|まんが|漫画|劇画|タテヨミ|単話|分冊版|プチキス|マイクロ)[^\]】）)]*[\]】）)]/i,
     /【(?:単話|分冊版|描き下ろし|フルカラー|コミック版)】/,
     /[\[【（(][^\]】）)]*(?:ジャンプ|サンデー|マガジンKC|アフタヌーン|モーニング|イブニング|ヤングアニマル|花とゆめ|マーガレット|りぼん|ちゃお|ガンガン|ハルタ|HARTA|バンブー|MFC|ビーム|ガルド|ゼノン|チャンピオン|アクション|スピリッツ|スペリオール|ビッグコミック|ヤンマガ|ヤンジャン)[^\]】）)]*[\]】）)]/i
   ];
   for (var c = 0; c < comicPatterns.length; c++) {
     if (comicPatterns[c].test(title)) {
-      return { excluded: true, reason: '漫画・コミックレーベル判定' };
+      return { excluded: true, reason: '漫画・コミック判定' };
     }
   }
 
@@ -376,6 +315,11 @@ function kindle_checkTitleExclusion_(rawTitle, rawAuthor) {
 /* ============================================================================
  * 3. 書誌情報の逆引き補完（NDL Search ➔ 版元ドットコム）＆精密分類
  * ============================================================================ */
+
+function kindle_extractLabelHint_(rawTitle) {
+  var m = String(rawTitle || '').match(/[\(（]([^\)）]*(?:文庫|新書|選書|ブックス|ノベルス|ノベルズ))[\)）]\s*$/);
+  return (m && m[1]) ? m[1].trim() : '';
+}
 
 function kindle_cleanTitleForLookup_(rawTitle) {
   return String(rawTitle || '')
@@ -388,7 +332,6 @@ function kindle_cleanTitleForLookup_(rawTitle) {
 }
 
 function kindle_cleanDisplayTitle_(rawTitle) {
-  // Kindle特有の末尾レーベル括弧「(講談社文庫)」「【Kindle限定特典付】」等をスッキリ整形
   return String(rawTitle || '')
     .replace(/\[Kindle版\]/gi, '')
     .replace(/【[^】]*(?:特典|Kindle|電子書籍|キャンペーン|期間限定)[^】]*】/gi, '')
@@ -398,10 +341,6 @@ function kindle_cleanDisplayTitle_(rawTitle) {
     .trim();
 }
 
-/**
- * タイトル＋著者から国会図書館サーチと版元ドットコムを照会し、
- * ①漫画・雑誌の精密除外判定 と ②紙版13桁ISBN・出版社・発売日・書影の補完 を行う
- */
 function kindle_resolveAndEnrichBook_(rawItem, skipFilter) {
   var rawTitle = isbnScanner_cleanText_(rawItem.title || '');
   var rawAuthor = kindle_cleanKindleAuthor_(rawItem.author || '');
@@ -415,13 +354,13 @@ function kindle_resolveAndEnrichBook_(rawItem, skipFilter) {
     }
   }
 
+  var labelHint = kindle_extractLabelHint_(rawTitle);
   var searchTitle = kindle_cleanTitleForLookup_(rawTitle);
   var mainSegment = searchTitle.split(/[\s　:：―ー\-〜～]+/)[0] || searchTitle;
   var primaryAuthor = rawAuthor.split(/[,、\/／\s　]+/)[0] || '';
 
-  var ndlMatch = kindle_searchNdlForBook_(searchTitle, mainSegment, primaryAuthor);
+  var ndlMatch = kindle_searchNdlForBook_(searchTitle, mainSegment, primaryAuthor, labelHint);
 
-  // NDL上で該当タイトル＋著者のレコードが「雑誌」または「漫画(NDC 726.1)のみ」だった場合は除外
   if (!skipFilter && ndlMatch && ndlMatch.isComicOrMagazineOnly) {
     return {
       excluded: true,
@@ -435,7 +374,6 @@ function kindle_resolveAndEnrichBook_(rawItem, skipFilter) {
   var hanmotoBook = null;
 
   if (paperIsbn13) {
-    // 版元ドットコムから詳細書誌（書店発売日・発行元・書影）＋Cコード/ジャンル確認
     var hmCheck = kindle_fetchHanmotoWithGenre_(paperIsbn13);
     if (!skipFilter && hmCheck && hmCheck.isComicOrMagazine) {
       return {
@@ -483,7 +421,7 @@ function kindle_resolveAndEnrichBook_(rawItem, skipFilter) {
   };
 }
 
-function kindle_searchNdlForBook_(fullCleanTitle, mainTitle, primaryAuthor) {
+function kindle_searchNdlForBook_(fullCleanTitle, mainTitle, primaryAuthor, labelHint) {
   var candidateQueries = [];
   if (fullCleanTitle) {
     candidateQueries.push({ t: fullCleanTitle, a: primaryAuthor });
@@ -492,7 +430,6 @@ function kindle_searchNdlForBook_(fullCleanTitle, mainTitle, primaryAuthor) {
     candidateQueries.push({ t: mainTitle, a: primaryAuthor });
   }
   if (primaryAuthor && mainTitle && mainTitle.length >= 4) {
-    // 外国人著者表記ゆれ（マシュー・サイド vs サイド, マシュー 等）対策として書名単独検索もフォールバック用意
     candidateQueries.push({ t: fullCleanTitle || mainTitle, a: '' });
   }
 
@@ -544,7 +481,6 @@ function kindle_searchNdlForBook_(fullCleanTitle, mainTitle, primaryAuthor) {
       }
       if (cat !== '図書') continue;
 
-      // NDC分類とシリーズ名で漫画判定（小説のコミカライズ版を誤選択しないため分離）
       var subjects = item.getChildren('subject', nsDc) || [];
       var isComicRecord = /コミックス|コミック|COMICS|COMIX|漫画|マンガ/i.test(series);
       for (var s = 0; s < subjects.length; s++) {
@@ -560,7 +496,6 @@ function kindle_searchNdlForBook_(fullCleanTitle, mainTitle, primaryAuthor) {
         continue;
       }
 
-      // ISBN抽出
       var ids = item.getChildren('identifier', nsDc) || [];
       var isbn13 = '';
       for (var k = 0; k < ids.length; k++) {
@@ -585,6 +520,7 @@ function kindle_searchNdlForBook_(fullCleanTitle, mainTitle, primaryAuthor) {
       normalBooks.push({
         isbn13: isbn13,
         title: itemTitle,
+        series: series,
         author: authList.join(' '),
         publisher: pub,
         pubdate: isbnScanner_formatDateForSheet_(issued)
@@ -592,6 +528,14 @@ function kindle_searchNdlForBook_(fullCleanTitle, mainTitle, primaryAuthor) {
     }
 
     if (normalBooks.length > 0) {
+      // Kindle書名に「(文春文庫)」等のレーベル指定がある場合、同じレーベルのISBNを最優先で選択
+      if (labelHint) {
+        for (var b = 0; b < normalBooks.length; b++) {
+          if (normalBooks[b].series && normalBooks[b].series.indexOf(labelHint) !== -1) {
+            return normalBooks[b];
+          }
+        }
+      }
       return normalBooks[0];
     }
     if (comicCount > 0 && normalBooks.length === 0) {
@@ -639,7 +583,6 @@ function kindle_fetchHanmotoWithGenre_(isbn13) {
  * ============================================================================ */
 
 function kindle_findDuplicateInNotion_(book) {
-  // 1) 13桁紙版ISBNでの重複チェック
   if (book.paperIsbn13) {
     var byIsbn = isbnScanner_findDuplicateInNotion_(book.paperIsbn13);
     if (byIsbn) return byIsbn;
@@ -649,7 +592,6 @@ function kindle_findDuplicateInNotion_(book) {
   var m = schema.mapping;
   var orFilters = [];
 
-  // 2) ASIN（B0...）での重複チェック（例：既に B0957B1LD5 で登録済みの場合）
   if (book.asin && m.isbn && m.isbn.type === 'rich_text') {
     orFilters.push({
       property: m.isbn.name,
@@ -657,7 +599,6 @@ function kindle_findDuplicateInNotion_(book) {
     });
   }
 
-  // 3) タイトル前方一致での重複チェック（既にASINで登録済みの本が紙版ISBNに解決された場合の二重登録を防止）
   var baseTitle = String(book.title || '').split(/\s*[:：]\s*/)[0].trim();
   if (baseTitle && baseTitle.length >= 2 && m.title) {
     orFilters.push({
@@ -678,7 +619,6 @@ function kindle_findDuplicateInNotion_(book) {
   for (var i = 0; i < results.length; i++) {
     var page = results[i];
 
-    // ASIN完全一致チェック
     if (book.asin && m.isbn && page.properties[m.isbn.name]) {
       var pIsbn = page.properties[m.isbn.name];
       if (pIsbn.type === 'rich_text') {
@@ -689,7 +629,6 @@ function kindle_findDuplicateInNotion_(book) {
       }
     }
 
-    // タイトル正規化一致チェック
     if (normTarget && m.title && page.properties[m.title.name]) {
       var pTitle = page.properties[m.title.name];
       var existingTitle = (pTitle.title || []).map(function(r) { return r.plain_text || ''; }).join('');
@@ -743,7 +682,6 @@ function kindle_processAndSaveBooks_(rawItems, opts) {
       }
 
       if (!options.dryRun) {
-        // Kindle連携では常に「表紙」列（includeCover = true）をONにしてNotion DBのみへ追記
         var createdUrl = isbnScanner_appendToNotion_(enriched, true);
         out.saved.push({
           isbn: enriched.isbn,
