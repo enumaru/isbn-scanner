@@ -106,6 +106,10 @@ function doPost(e) {
       });
     }
 
+    if (action.indexOf('kindle_') === 0 && typeof kindle_handleWebAction_ === 'function') {
+      return isbnScanner_jsonResponse_(kindle_handleWebAction_(action, payload));
+    }
+
     if (action !== 'save') {
       return isbnScanner_jsonResponse_({ ok: false, error: '未対応のactionです: ' + action });
     }
@@ -818,7 +822,7 @@ function isbnScanner_appendToNotion_(book, includeCover) {
   if (includeCover && m.cover && m.cover.type === 'files' && book.coverUrl) {
     propsPayload[m.cover.name] = {
       files: [{
-        name: book.isbn + '.jpg',
+        name: (book.isbn || 'cover') + '.jpg',
         type: 'external',
         external: { url: book.coverUrl }
       }]

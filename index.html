@@ -46,13 +46,97 @@
     </header>
 
     <!-- Mode Switcher -->
-    <section class="mode-switcher" aria-label="スキャンモード切替">
+    <section class="mode-switcher mode-switcher-3" aria-label="スキャンモード切替">
       <button id="mode-confirm" class="mode-btn active" type="button" data-mode="confirm">
-        📋 確認して保存
+        📋 確認保存
       </button>
       <button id="mode-continuous" class="mode-btn" type="button" data-mode="continuous">
-        ⚡ 連続自動保存
+        ⚡ 連続保存
       </button>
+      <button id="mode-kindle" class="mode-btn" type="button" data-mode="kindle">
+        📚 Kindle取込
+      </button>
+    </section>
+
+    <!-- Kindle Bulk Importer Section -->
+    <section id="kindle-section" class="kindle-card hidden">
+      <div class="kindle-intro">
+        <h2 class="kindle-title">📚 Kindle蔵書 ➔ Notion 一括連携</h2>
+        <p class="kindle-desc">
+          漫画・雑誌を自動除外し、紙版があれば版元ドットコムの13桁ISBN・出版社・発売日・表紙を自動補完して <strong>Notion DB（DB_Reading list）のみ</strong> へ一括追記します。
+        </p>
+
+        <div class="kindle-steps">
+          <div class="kindle-step-row">
+            <span class="step-num">1</span>
+            <div class="step-body">
+              <p>PCブラウザで下のボタンを<strong>ブックマークバーへドラッグ</strong>（またはコードをコピーしてブックマーク登録）します。</p>
+              <div class="bookmarklet-bar">
+                <a id="bookmarklet-link" href="#" class="bookmarklet-pill" title="ブックマークバーにドラッグしてください">
+                  📚 Kindle➔Notion抽出
+                </a>
+                <button id="btn-copy-bookmarklet" class="btn btn-outline btn-sm" type="button">
+                  📋 コードをコピー
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="kindle-step-row">
+            <span class="step-num">2</span>
+            <div class="step-body">
+              <p>
+                <a href="https://read.amazon.co.jp/" target="_blank" rel="noopener noreferrer" class="hanmoto-ext-link">Kindle Cloud Reader (read.amazon.co.jp) ↗</a>
+                （全冊一括取得・推奨）または
+                <a href="https://www.amazon.co.jp/hz/mycd/digital-console/contentlist/booksAll/dateDsc/" target="_blank" rel="noopener noreferrer" class="hanmoto-ext-link">コンテンツと端末の管理 ↗</a>
+                を開き、登録したブックマークを押すと下の一覧に自動読込されます。
+              </p>
+              <div class="kindle-sub-actions">
+                <button id="btn-paste-kindle" class="btn btn-secondary btn-sm" type="button">
+                  📥 クリップボードから読込
+                </button>
+                <button id="btn-sync-gmail-now" class="btn btn-outline btn-sm" type="button">
+                  ✉️ Gmail注文メールを今すぐ同期
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Kindle Preview List & Controls -->
+      <div id="kindle-list-panel" class="kindle-list-panel hidden">
+        <div class="kindle-summary-bar">
+          <div class="kindle-counts">
+            <span id="kindle-selected-count" class="badge badge-info">取込対象: 0冊</span>
+            <span id="kindle-excluded-count" class="badge badge-muted">漫画・雑誌除外: 0冊</span>
+          </div>
+          <label class="checkbox-row checkbox-compact">
+            <input id="kindle-show-excluded" type="checkbox">
+            <span>除外分も表示</span>
+          </label>
+        </div>
+
+        <!-- Progress bar during batch import -->
+        <div id="kindle-progress-box" class="kindle-progress-box hidden">
+          <div class="kindle-progress-header">
+            <span id="kindle-progress-text">Notionへ登録中... (0 / 0)</span>
+            <span id="kindle-progress-stats">新規: 0 / 重複: 0 / 除外: 0</span>
+          </div>
+          <div class="progress-track">
+            <div id="kindle-progress-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <ul id="kindle-items-list" class="kindle-items-list"></ul>
+
+        <div class="kindle-footer-actions">
+          <button id="btn-clear-kindle" class="btn btn-ghost" type="button">クリア</button>
+          <button id="btn-import-kindle" class="btn btn-primary" type="button">
+            🚀 選択した本をNotionへ一括登録
+          </button>
+        </div>
+      </div>
     </section>
 
     <!-- Camera Scanner Section -->

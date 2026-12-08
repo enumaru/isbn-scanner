@@ -1,4 +1,4 @@
-const CACHE_NAME = 'isbn-scanner-v2';
+const CACHE_NAME = 'isbn-scanner-v3';
 const APP_SHELL = [
   './',
   './index.html',
@@ -37,7 +37,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // クエリパラメータ付きの起動（Android共有メニュー ?url=... 等）もキャッシュ済みindex.htmlで受け止める
   const cacheKey = url.pathname.endsWith('/') ? './index.html' : req;
 
   event.respondWith(

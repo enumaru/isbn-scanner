@@ -1,5 +1,5 @@
 /**
- * ISBN Book Scanner — Frontend Application (版元ドットコム起点 / Android PWA + GAS)
+ * ISBN Book Scanner & Kindle-to-Notion Importer — Frontend Application
  */
 
 const STORAGE_KEYS = {
@@ -12,7 +12,7 @@ const STORAGE_KEYS = {
 const ZOOM_PRESETS = [1.0, 1.5, 2.0];
 
 const state = {
-  mode: localStorage.getItem(STORAGE_KEYS.MODE) || 'confirm', // 'confirm' | 'continuous'
+  mode: localStorage.getItem(STORAGE_KEYS.MODE) || 'confirm', // 'confirm' | 'continuous' | 'kindle'
   soundEnabled: localStorage.getItem(STORAGE_KEYS.SOUND) !== 'false',
   settings: loadSettings(),
   history: loadHistory(),
@@ -29,7 +29,9 @@ const state = {
   lastContinuousIsbn: '',
   lastContinuousAt: 0,
   currentBook: null,
-  isSaving: false
+  isSaving: false,
+  kindleItems: [],
+  isImportingKindle: false
 };
 
 /* ============================================================================
@@ -42,6 +44,24 @@ const el = {
   btnSettings: document.getElementById('btn-settings'),
   modeConfirm: document.getElementById('mode-confirm'),
   modeContinuous: document.getElementById('mode-continuous'),
+  modeKindle: document.getElementById('mode-kindle'),
+  scannerSection: document.getElementById('scanner-section'),
+  kindleSection: document.getElementById('kindle-section'),
+  bookmarkletLink: document.getElementById('bookmarklet-link'),
+  btnCopyBookmarklet: document.getElementById('btn-copy-bookmarklet'),
+  btnPasteKindle: document.getElementById('btn-paste-kindle'),
+  btnSyncGmailNow: document.getElementById('btn-sync-gmail-now'),
+  kindleListPanel: document.getElementById('kindle-list-panel'),
+  kindleSelectedCount: document.getElementById('kindle-selected-count'),
+  kindleExcludedCount: document.getElementById('kindle-excluded-count'),
+  kindleShowExcluded: document.getElementById('kindle-show-excluded'),
+  kindleProgressBox: document.getElementById('kindle-progress-box'),
+  kindleProgressText: document.getElementById('kindle-progress-text'),
+  kindleProgressStats: document.getElementById('kindle-progress-stats'),
+  kindleProgressFill: document.getElementById('kindle-progress-fill'),
+  kindleItemsList: document.getElementById('kindle-items-list'),
+  btnClearKindle: document.getElementById('btn-clear-kindle'),
+  btnImportKindle: document.getElementById('btn-import-kindle'),
   video: document.getElementById('camera-video'),
   placeholder: document.getElementById('camera-placeholder'),
   btnStartCamera: document.getElementById('btn-start-camera'),
@@ -97,7 +117,13 @@ init();
 
 function init() {
   importSetupFromUrlHash();
+  if (location.hash === '#kindle' || location.hash === '#kindle-import') {
+    state.mode = 'kindle';
+    history.replaceState(null, '', location.pathname + location.search);
+  }
   registerServiceWorker();
+  setupBookmarkletCode();
+  setupKindlePostMessageReceiver();
   renderModeUI();
   renderSoundUI();
   renderHistory();
@@ -106,6 +132,8 @@ function init() {
 
   const sharedIsbn = consumeIncomingShareParams();
   if (sharedIsbn) {
+    if (state.mode === 'kindle') state.mode = 'confirm';
+    renderModeUI();
     onIsbnDetected(sharedIsbn, true);
   } else if (state.settings.gasUrl) {
     verifyGasConnectionSilent();
@@ -158,9 +186,6 @@ function saveHistoryToStorage() {
   localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(state.history.slice(0, 30)));
 }
 
-/**
- * URLハッシュ `#setup=...` から設定をインポートし、即座にアドレスバーから消去する
- */
 function importSetupFromUrlHash() {
   if (!location.hash || !location.hash.includes('setup=')) return;
   try {
@@ -184,9 +209,6 @@ function importSetupFromUrlHash() {
   } catch (_) {}
 }
 
-/**
- * Android Chromeの「共有（Share）」メニューから版元ドットコムページ等が渡された場合にISBNを抽出
- */
 function consumeIncomingShareParams() {
   if (!location.search) return '';
   try {
@@ -213,6 +235,7 @@ function consumeIncomingShareParams() {
 function bindEvents() {
   el.modeConfirm.addEventListener('click', () => setMode('confirm'));
   el.modeContinuous.addEventListener('click', () => setMode('continuous'));
+  el.modeKindle.addEventListener('click', () => setMode('kindle'));
 
   el.btnSound.addEventListener('click', () => {
     state.soundEnabled = !state.soundEnabled;
@@ -271,6 +294,31 @@ function bindEvents() {
     showToast('履歴をクリアしました');
   });
 
+  // Kindle Importer Events
+  el.bookmarkletLink.addEventListener('click', (e) => {
+    e.preventDefault();
+    showToast('💡 このボタンはPCのブックマークバーへドラッグして登録してください');
+  });
+
+  el.btnCopyBookmarklet.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(buildKindleBookmarklet());
+      showToast('✅ ブックマークレットのコードをコピーしました！ブックマークのURL欄に貼り付けてください');
+    } catch (_) {
+      showToast('⚠️ コピーできませんでした');
+    }
+  });
+
+  el.btnPasteKindle.addEventListener('click', handlePasteKindleClipboard);
+  el.btnSyncGmailNow.addEventListener('click', handleSyncGmailNow);
+  el.kindleShowExcluded.addEventListener('change', renderKindleList);
+  el.btnClearKindle.addEventListener('click', () => {
+    state.kindleItems = [];
+    el.kindleListPanel.classList.add('hidden');
+    el.kindleProgressBox.classList.add('hidden');
+  });
+  el.btnImportKindle.addEventListener('click', handleBatchImportKindleToNotion);
+
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && state.stream) {
       stopCamera();
@@ -281,23 +329,441 @@ function bindEvents() {
 function setMode(mode) {
   state.mode = mode;
   localStorage.setItem(STORAGE_KEYS.MODE, mode);
+  if (mode === 'kindle' && state.stream) {
+    stopCamera();
+  }
   renderModeUI();
   if (mode === 'continuous') {
     hideBookCard();
     resumeScanning();
-    showToast('⚡ 連続自動保存モード（版元ドットコム自動取得）');
-  } else {
-    showToast('📋 確認して保存モードに切り替えました');
+    showToast('⚡ 連続自動保存モード');
+  } else if (mode === 'confirm') {
+    showToast('📋 確認して保存モード');
   }
 }
 
 function renderModeUI() {
   el.modeConfirm.classList.toggle('active', state.mode === 'confirm');
   el.modeContinuous.classList.toggle('active', state.mode === 'continuous');
+  el.modeKindle.classList.toggle('active', state.mode === 'kindle');
+
+  const isKindle = state.mode === 'kindle';
+  el.scannerSection.classList.toggle('hidden', isKindle);
+  el.kindleSection.classList.toggle('hidden', !isKindle);
+  if (isKindle) {
+    hideBookCard();
+  }
 }
 
 function renderSoundUI() {
   el.btnSound.textContent = state.soundEnabled ? '🔊' : '🔇';
+}
+
+/* ============================================================================
+ * Kindle Bulk Importer (Bookmarklet + postMessage + Batch GAS Sync)
+ * ============================================================================ */
+function buildKindleBookmarklet() {
+  const appUrl = `${location.origin}${location.pathname}#kindle`;
+  const appOrigin = location.origin;
+
+  // Runs inside read.amazon.co.jp (all pages via same-origin JSON API) OR amazon.co.jp/hz/mycd/...
+  const code = `(function(){
+    var APP_URL=${JSON.stringify(appUrl)};
+    var APP_ORIGIN=${JSON.stringify(appOrigin)};
+    var host=location.hostname;
+    if(host.indexOf('amazon.co.jp')===-1){
+      if(confirm('Kindle Cloud Reader (read.amazon.co.jp) を開きますか？\\n開いたあとでもう一度このブックマークを押してください。')){
+        location.href='https://read.amazon.co.jp/';
+      }
+      return;
+    }
+    var win=window.open(APP_URL,'isbn_scanner_kindle');
+    var badge=document.createElement('div');
+    badge.style.cssText='position:fixed;top:16px;right:16px;z-index:999999;background:#0f172a;color:#fff;padding:12px 18px;border-radius:12px;font-size:14px;font-weight:bold;box-shadow:0 8px 24px rgba(0,0,0,.4);border:1px solid #38bdf8;';
+    badge.textContent='📚 Kindle蔵書を読み取り中...';
+    document.body.appendChild(badge);
+    function sendToApp(items){
+      if(!items||!items.length){
+        badge.textContent='⚠️ 書籍が見つかりませんでした';
+        setTimeout(function(){badge.remove();},3000);
+        return;
+      }
+      var payload=JSON.stringify({type:'ISBN_SCANNER_KINDLE_DATA',items:items});
+      try{navigator.clipboard.writeText(payload);}catch(e){}
+      badge.textContent='✅ '+items.length+'冊を抽出しました！取込タブへ送信中...';
+      var tries=0;
+      var timer=setInterval(function(){
+        tries++;
+        if(win&&!win.closed){
+          win.postMessage({type:'ISBN_SCANNER_KINDLE_DATA',items:items},APP_ORIGIN);
+        }
+        if(tries>=18){
+          clearInterval(timer);
+          setTimeout(function(){badge.remove();},2500);
+        }
+      },300);
+    }
+    if(host==='read.amazon.co.jp'){
+      (async function(){
+        var all=[],tok=null,guard=0;
+        while(guard<40){
+          guard++;
+          var u='/kindle-library/search?query=&libraryType=BOOKS&sortType=recency&querySize=50'+(tok?'&paginationToken='+encodeURIComponent(tok):'');
+          var r=await fetch(u,{credentials:'include'});
+          if(!r.ok)break;
+          var d=await r.json();
+          var list=d.itemsList||[];
+          for(var i=0;i<list.length;i++){
+            var it=list[i];
+            all.push({
+              asin:it.asin||'',
+              title:it.title||'',
+              author:Array.isArray(it.authors)?it.authors.join(' '):(it.authors||''),
+              cover:it.productUrl||'',
+              isMangaFlag:!!(it.mangaOrComicAsin||/\\/manga/i.test(it.webReaderUrl||'')),
+              resourceType:it.resourceType||''
+            });
+          }
+          badge.textContent='📚 Kindle蔵書を取得中... '+all.length+'冊';
+          if(!d.paginationToken)break;
+          tok=d.paginationToken;
+        }
+        sendToApp(all);
+      })();
+    }else{
+      var items=[];
+      var nodes=document.querySelectorAll('[id^="content-title-"]');
+      nodes.forEach(function(tEl){
+        var asin=tEl.id.replace('content-title-','').trim();
+        var aEl=document.getElementById('content-author-'+asin);
+        var dEl=document.getElementById('content-date-'+asin);
+        var row=tEl.closest('tr,div[class*="DigitalEntity"],div[class*="row"]')||tEl.parentElement;
+        var img=row?row.querySelector('img[src*="media-amazon.com"]'):null;
+        items.push({
+          asin:asin,
+          title:(tEl.innerText||tEl.textContent||'').trim(),
+          author:aEl?(aEl.innerText||aEl.textContent||'').trim():'',
+          cover:img?img.src:'',
+          acquiredDate:dEl?(dEl.innerText||dEl.textContent||'').trim():''
+        });
+      });
+      sendToApp(items);
+    }
+  })();`.replace(/\s+/g, ' ');
+
+  return `javascript:${code}`;
+}
+
+function setupBookmarkletCode() {
+  if (el.bookmarkletLink) {
+    el.bookmarkletLink.href = buildKindleBookmarklet();
+  }
+}
+
+function setupKindlePostMessageReceiver() {
+  let lastBatchSignature = '';
+  window.addEventListener('message', (event) => {
+    const data = event.data;
+    if (!data || data.type !== 'ISBN_SCANNER_KINDLE_DATA' || !Array.isArray(data.items)) {
+      return;
+    }
+    const sig = `${data.items.length}:${data.items[0]?.asin || ''}:${data.items[data.items.length - 1]?.asin || ''}`;
+    if (sig === lastBatchSignature) return;
+    lastBatchSignature = sig;
+
+    setMode('kindle');
+    ingestKindleRawItems(data.items);
+  });
+}
+
+async function handlePasteKindleClipboard() {
+  try {
+    const txt = await navigator.clipboard.readText();
+    const parsed = JSON.parse(txt);
+    const items = Array.isArray(parsed) ? parsed : parsed?.items;
+    if (!Array.isArray(items) || items.length === 0) {
+      showToast('⚠️ クリップボードにKindle抽出データが見つかりません');
+      return;
+    }
+    ingestKindleRawItems(items);
+  } catch (_) {
+    showToast('⚠️ クリップボードの読み取りに失敗しました。先にAmazon画面でブックマークレットを実行してください');
+  }
+}
+
+function ingestKindleRawItems(rawItems) {
+  const existingMap = new Map(state.kindleItems.map((it) => [it.asin || it.title, it]));
+  let addedCount = 0;
+
+  for (const raw of rawItems) {
+    const title = String(raw.title || '').trim();
+    if (!title) continue;
+    const asin = String(raw.asin || '').trim().toUpperCase();
+    const key = asin || title;
+    if (existingMap.has(key)) continue;
+
+    const cleanAuthor = cleanKindleAuthorClient(raw.author || '');
+    const check = classifyKindleExclusionClient(raw, title);
+    const cover = upgradeAmazonCoverClient(raw.cover || '');
+
+    existingMap.set(key, {
+      key,
+      asin,
+      title,
+      author: cleanAuthor,
+      cover,
+      isMangaFlag: raw.isMangaFlag === true,
+      resourceType: raw.resourceType || '',
+      excluded: check.excluded,
+      excludeReason: check.reason,
+      selected: !check.excluded,
+      importStatus: '' // '' | 'saved' | 'dup' | 'excluded' | 'err'
+    });
+    addedCount++;
+  }
+
+  state.kindleItems = Array.from(existingMap.values());
+  el.kindleListPanel.classList.remove('hidden');
+  renderKindleList();
+  showToast(`📚 ${addedCount}冊を読み込みました（漫画・雑誌は自動でチェック解除済み）`);
+}
+
+function cleanKindleAuthorClient(rawAuthor) {
+  const s = Array.isArray(rawAuthor) ? rawAuthor.join(' ') : String(rawAuthor || '');
+  return s
+    .replace(/:\s*(?=,|$|\s)/g, ' ')
+    .replace(/：/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function upgradeAmazonCoverClient(url) {
+  if (!url) return '';
+  return String(url).trim().replace(/\._[A-Z0-9,_]+_\.(jpg|jpeg|png|webp)/i, '.$1');
+}
+
+function classifyKindleExclusionClient(raw, title) {
+  if (raw.isMangaFlag === true) {
+    return { excluded: true, reason: 'コミック属性' };
+  }
+  const rt = String(raw.resourceType || '').toUpperCase();
+  if (rt === 'MANGA' || rt === 'COMIC') return { excluded: true, reason: 'コミック' };
+  if (rt === 'MAGAZINE' || rt === 'NEWSPAPER' || rt === 'PERIODICAL') return { excluded: true, reason: '雑誌' };
+
+  const magRe = [
+    /[\[【（(]\s*雑誌\s*[\]】）)]/i,
+    /\d{4}年\s*\d{1,2}月号/,
+    /\d{4}年\s*\d{1,2}月\s*\d{1,2}日号/,
+    /\b20\d{2}\s*[\/.\-]\s*\d{1,2}月号/,
+    /\d{1,2}\s*[\/／]\s*\d{1,2}\s*(?:・\s*\d{1,2}\s*[\/／]\s*\d{1,2}\s*)?合併号/,
+    /\d{1,2}\s*[\/／]\s*\d{1,2}号/,
+    /(?:^|[\s　【\[])(?:週刊|隔週刊|月刊|季刊|別冊|増刊)\s*[^\s　]+.*(?:号|Vol\.|20\d{2})/i,
+    /[\[【（(][^\]】）)]*(?:ムック|MOOK)[^\]】）)]*[\]】）)]/i
+  ];
+  for (const re of magRe) {
+    if (re.test(title)) return { excluded: true, reason: '雑誌' };
+  }
+
+  const comicRe = [
+    /コミックス|コミック|COMICS|COMIX/i,
+    /[\[【（(][^\]】）)]*(?:マンガ|まんが|漫画|劇画|タテヨミ|単話|分冊版|プチキス|マイクロ)[^\]】）)]*[\]】）)]/i,
+    /【(?:単話|分冊版|描き下ろし|フルカラー|コミック版)】/,
+    /[\[【（(][^\]】）)]*(?:ジャンプ|サンデー|マガジンKC|アフタヌーン|モーニング|イブニング|ヤングアニマル|花とゆめ|マーガレット|りぼん|ちゃお|ガンガン|ハルタ|HARTA|バンブー|MFC|ビーム|ガルド|ゼノン|チャンピオン|アクション|スピリッツ|スペリオール|ビッグコミック|ヤンマガ|ヤンジャン)[^\]】）)]*[\]】）)]/i
+  ];
+  for (const re of comicRe) {
+    if (re.test(title)) return { excluded: true, reason: '漫画' };
+  }
+
+  return { excluded: false, reason: '' };
+}
+
+function renderKindleList() {
+  const showExcluded = el.kindleShowExcluded.checked;
+  const selectedCount = state.kindleItems.filter((i) => i.selected).length;
+  const excludedCount = state.kindleItems.filter((i) => i.excluded).length;
+
+  el.kindleSelectedCount.textContent = `取込対象: ${selectedCount}冊`;
+  el.kindleExcludedCount.textContent = `漫画・雑誌除外: ${excludedCount}冊`;
+
+  el.kindleItemsList.innerHTML = '';
+
+  for (const item of state.kindleItems) {
+    if (!showExcluded && item.excluded && !item.selected) continue;
+
+    const li = document.createElement('li');
+    li.className = `kindle-item${item.excluded && !item.selected ? ' is-excluded' : ''}`;
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = item.selected;
+    cb.disabled = state.isImportingKindle || item.importStatus === 'saved' || item.importStatus === 'dup';
+    cb.addEventListener('change', () => {
+      item.selected = cb.checked;
+      renderKindleList();
+    });
+
+    const img = document.createElement('img');
+    img.className = 'kindle-thumb';
+    if (item.cover) {
+      img.src = item.cover;
+    }
+
+    const body = document.createElement('div');
+    body.className = 'kindle-item-body';
+
+    const tDiv = document.createElement('div');
+    tDiv.className = 'kindle-item-title';
+    tDiv.textContent = item.title;
+
+    const sDiv = document.createElement('div');
+    sDiv.className = 'kindle-item-sub';
+    const statusLabel =
+      item.importStatus === 'saved'
+        ? '✅ Notion登録完了'
+        : item.importStatus === 'dup'
+          ? '⚠️ Notion登録済み'
+          : item.importStatus === 'excluded'
+            ? '🚫 書誌判定で漫画/雑誌除外'
+            : item.excludeReason
+              ? `🚫 ${item.excludeReason}`
+              : '';
+    sDiv.textContent = [statusLabel, item.author, item.asin].filter(Boolean).join(' / ');
+
+    body.appendChild(tDiv);
+    body.appendChild(sDiv);
+
+    li.appendChild(cb);
+    li.appendChild(img);
+    li.appendChild(body);
+    el.kindleItemsList.appendChild(li);
+  }
+}
+
+async function handleBatchImportKindleToNotion() {
+  if (state.isImportingKindle) return;
+  if (!state.settings.gasUrl) {
+    openSettingsModal();
+    showToast('⚠️ 先にGAS WebアプリURLを設定してください');
+    return;
+  }
+
+  const targets = state.kindleItems.filter(
+    (it) => it.selected && it.importStatus !== 'saved' && it.importStatus !== 'dup'
+  );
+  if (targets.length === 0) {
+    showToast('ℹ️ 登録対象の本がありません');
+    return;
+  }
+
+  state.isImportingKindle = true;
+  el.btnImportKindle.disabled = true;
+  el.kindleProgressBox.classList.remove('hidden');
+
+  const BATCH_SIZE = 4;
+  let processed = 0;
+  let totalSaved = 0;
+  let totalDup = 0;
+  let totalExcluded = 0;
+
+  const updateProgress = () => {
+    const pct = Math.round((processed / targets.length) * 100);
+    el.kindleProgressText.textContent = `Notionへ登録中... (${processed} / ${targets.length})`;
+    el.kindleProgressStats.textContent = `新規: ${totalSaved} / 重複: ${totalDup} / 追加除外: ${totalExcluded}`;
+    el.kindleProgressFill.style.width = `${pct}%`;
+  };
+  updateProgress();
+
+  try {
+    for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+      const chunk = targets.slice(i, i + BATCH_SIZE);
+      const res = await callGasPost({
+        action: 'kindle_import',
+        secret: state.settings.secret,
+        // ユーザーが手動でチェックONにした項目はフィルタを強制通過させる（自動選択のままのものは精密書誌フィルタも適用）
+        items: chunk.map((c) => ({
+          asin: c.asin,
+          title: c.title,
+          author: c.author,
+          cover: c.cover,
+          isMangaFlag: c.excluded ? false : c.isMangaFlag,
+          resourceType: c.excluded ? '' : c.resourceType
+        }))
+      });
+
+      if (res && res.ok) {
+        const savedSet = new Set((res.saved || []).map((x) => x.asin || x.title));
+        const dupSet = new Set((res.duplicates || []).map((x) => x.asin || x.title));
+        const excSet = new Set((res.excluded || []).map((x) => x.asin || x.title));
+
+        for (const c of chunk) {
+          if (savedSet.has(c.asin) || savedSet.has(c.title)) {
+            c.importStatus = 'saved';
+            c.selected = false;
+          } else if (dupSet.has(c.asin) || dupSet.has(c.title)) {
+            c.importStatus = 'dup';
+            c.selected = false;
+          } else if (excSet.has(c.asin) || excSet.has(c.title)) {
+            c.importStatus = 'excluded';
+            c.excluded = true;
+            c.selected = false;
+          }
+        }
+
+        for (const s of res.saved || []) {
+          totalSaved++;
+          addHistoryItem(s, 'ok', 'Kindle➔Notion', s.notionUrl);
+        }
+        totalDup += (res.duplicates || []).length;
+        totalExcluded += (res.excluded || []).length;
+      }
+
+      processed += chunk.length;
+      updateProgress();
+      renderKindleList();
+    }
+
+    el.kindleProgressText.textContent = `✅ 完了 (${targets.length}冊処理)`;
+    showToast(`✅ Kindle一括連携完了！ 新規登録: ${totalSaved}冊 / 重複スキップ: ${totalDup}冊`);
+  } catch (_) {
+    showToast('❌ 一括登録中にGAS通信エラーが発生しました（GASが最新バージョンでデプロイされているか確認してください）');
+  } finally {
+    state.isImportingKindle = false;
+    el.btnImportKindle.disabled = false;
+    renderKindleList();
+  }
+}
+
+async function handleSyncGmailNow() {
+  if (!state.settings.gasUrl) {
+    openSettingsModal();
+    showToast('⚠️ 先にGAS WebアプリURLを設定してください');
+    return;
+  }
+  el.btnSyncGmailNow.disabled = true;
+  el.btnSyncGmailNow.textContent = '✉️ Gmail確認中...';
+  try {
+    const res = await callGasPost({
+      action: 'kindle_sync_gmail',
+      secret: state.settings.secret,
+      maxThreads: 15
+    });
+    if (res && res.ok && res.summary) {
+      const s = res.summary;
+      for (const b of s.saved || []) {
+        addHistoryItem(b, 'ok', 'Gmail➔Notion', b.notionUrl);
+      }
+      showToast(
+        `✅ Gmail同期完了：新規 ${(s.saved || []).length}冊 / 重複 ${(s.skippedDuplicate || []).length}冊 / 漫画雑誌除外 ${(s.excludedComicMagazine || []).length}冊`
+      );
+    } else {
+      showToast(`⚠️ Gmail同期エラー: ${res?.error || 'GASのGmail権限承認・デプロイ更新を確認してください'}`);
+    }
+  } catch (_) {
+    showToast('❌ GAS通信エラー：GASでGmail権限の承認とデプロイ更新が完了しているか確認してください');
+  } finally {
+    el.btnSyncGmailNow.disabled = false;
+    el.btnSyncGmailNow.textContent = '✉️ Gmail注文メールを今すぐ同期';
+  }
 }
 
 /* ============================================================================
@@ -529,7 +995,6 @@ async function onIsbnDetected(isbn13, isManual) {
     state.scanningPaused = true;
   }
 
-  // GAS未設定時は版元ドットコムへの直リンク付きカードを表示しつつ設定を案内
   if (!state.settings.gasUrl) {
     const bareBook = {
       isbn: isbn13,
@@ -548,7 +1013,6 @@ async function onIsbnDetected(isbn13, isManual) {
     return;
   }
 
-  // 連続自動保存モード（GASへ1往復で「版元ドットコム取得 ➔ 重複判定 ➔ 両DB保存」まで完結）
   if (state.mode === 'continuous' && !isManual) {
     showLoading(`ISBN ${isbn13} を版元ドットコムから取得＆自動保存中...`);
     try {
@@ -559,7 +1023,6 @@ async function onIsbnDetected(isbn13, isManual) {
     return;
   }
 
-  // 確認モード（GAS経由で版元ドットコムから情報取得 ＋ 同時に既存登録の重複照会も実行）
   showLoading(`版元ドットコムから ISBN ${isbn13} の情報を取得中...`);
   try {
     const res = await callGasPost({
@@ -895,15 +1358,22 @@ function handleGenerateSetupQr() {
  * History & Feedback Utilities
  * ============================================================================ */
 function addHistoryItem(book, statusType, badgeLabel, notionUrl) {
+  const code = book.isbn || book.asin || '';
+  const extUrl = /^97[89]\d{10}$/.test(code)
+    ? `https://www.hanmoto.com/bd/isbn/${code}`
+    : code
+      ? `https://www.amazon.co.jp/dp/${code}`
+      : 'https://www.hanmoto.com/';
+
   state.history.unshift({
-    isbn: book.isbn,
-    title: book.title || book.isbn,
+    isbn: code,
+    title: book.title || code,
     author: book.author || '',
     publisher: book.publisher || '',
     statusType,
     badgeLabel,
     notionUrl: notionUrl || null,
-    hanmotoUrl: `https://www.hanmoto.com/bd/isbn/${book.isbn}`,
+    hanmotoUrl: extUrl,
     at: new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })
   });
   state.history = state.history.slice(0, 30);
@@ -1006,7 +1476,7 @@ function showToast(msg) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     el.toast.classList.add('hidden');
-  }, 3200);
+  }, 3400);
 }
 
 /* ============================================================================
@@ -1016,14 +1486,12 @@ export function extractOrNormalizeIsbn13(rawInput) {
   if (!rawInput) return '';
   const text = String(rawInput).trim();
 
-  // 版元ドットコムURL (https://www.hanmoto.com/bd/isbn/978...) から抽出
   const urlMatch = text.match(/hanmoto\.com\/bd\/isbn\/([0-9Xx\-]+)/i);
   if (urlMatch && urlMatch[1]) {
     const fromUrl = normalizeToIsbn13(urlMatch[1]);
     if (fromUrl) return fromUrl;
   }
 
-  // 共有テキスト内のISBN-13を抽出
   const m13 = text.match(/97[89][0-9\-]{10,14}/);
   if (m13) {
     const norm13 = normalizeToIsbn13(m13[0]);
