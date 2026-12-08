@@ -124,10 +124,10 @@ function kindle_syncFromGmail(maxThreads) {
 }
 
 /**
- * 【1時間おきの自動同期トリガーを設定】
- * 一度実行すると、以後1時間ごとに `kindle_syncFromGmail` がバックグラウンドで自動実行されます。
+ * 【24時間おき（1日1回）の自動同期トリガーを設定】
+ * 一度実行すると、以後24時間ごとに `kindle_syncFromGmail` がバックグラウンドで自動実行されます。
  */
-function kindle_setupHourlyTrigger() {
+function kindle_setupDailyTrigger() {
   var triggers = ScriptApp.getProjectTriggers();
   for (var i = 0; i < triggers.length; i++) {
     if (triggers[i].getHandlerFunction() === 'kindle_syncFromGmail') {
@@ -136,9 +136,9 @@ function kindle_setupHourlyTrigger() {
   }
   ScriptApp.newTrigger('kindle_syncFromGmail')
     .timeBased()
-    .everyHours(1)
+    .everyDays(1)
     .create();
-  Logger.log('✅ 1時間おきの Gmail Kindle自動同期トリガーを設定しました。');
+  Logger.log('✅ 24時間おき（1日1回）の Gmail Kindle自動同期トリガーを設定しました。');
 }
 
 /**
