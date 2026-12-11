@@ -110,6 +110,10 @@ function doPost(e) {
       return isbnScanner_jsonResponse_(kindle_handleWebAction_(action, payload));
     }
 
+    if (action.indexOf('reading_') === 0 && typeof reading_handleWebAction_ === 'function') {
+      return isbnScanner_jsonResponse_(reading_handleWebAction_(action, payload));
+    }
+
     if (action !== 'save') {
       return isbnScanner_jsonResponse_({ ok: false, error: '未対応のactionです: ' + action });
     }
